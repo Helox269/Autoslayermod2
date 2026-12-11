@@ -5,7 +5,11 @@ import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
+import net.minecraft.entity.monster.EntityBlaze;
+import net.minecraft.entity.monster.EntityEnderman;
+import net.minecraft.entity.monster.EntitySpider;
 import net.minecraft.entity.monster.EntityZombie;
+import net.minecraft.entity.passive.EntityWolf;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.StringUtils;
@@ -21,7 +25,10 @@ import org.lwjgl.input.Keyboard;
 @Mod(modid = "autoslayer", version = "1.0", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
-    private static final Class<? extends EntityLivingBase> MOB = EntityZombie.class;
+    private static final Class<?>[] MOBS = {
+        EntityZombie.class, EntitySpider.class, EntityWolf.class, EntityEnderman.class, EntityBlaze.class
+    };
+    private static final String[] NAMES = {"Zombie", "Spider", "Wolf", "Enderman", "Blaze"};
     private static final String WEAPON = "Midas";                 // part of your weapon's name
     private static final String HEAL_ITEM = "Wand of Atonement";  // part of your healing item's name
     private static final float HEAL_BELOW = 0.6F;                 // heal under 60% health
@@ -29,6 +36,8 @@ public class AutoSlayerMod {
 
     private final Minecraft mc = Minecraft.getMinecraft();
     private final KeyBinding toggle = new KeyBinding("Toggle auto slayer", Keyboard.KEY_L, "Auto Slayer");
+    private final KeyBinding next = new KeyBinding("Change slayer type", Keyboard.KEY_O, "Auto Slayer");
+    private int type; // 0 = Zombie
     private boolean enabled, bossMode;
     private Object world;
     private int attackDelay, healDelay;
@@ -36,12 +45,20 @@ public class AutoSlayerMod {
     @Mod.EventHandler
     public void init(FMLInitializationEvent e) {
         ClientRegistry.registerKeyBinding(toggle);
+        ClientRegistry.registerKeyBinding(next);
         MinecraftForge.EVENT_BUS.register(this);
     }
 
     @SubscribeEvent
     public void onKey(InputEvent.KeyInputEvent e) {
-        if (mc.thePlayer == null || !toggle.isPressed()) return;
+        if (mc.thePlayer == null) return;
+        if (next.isPressed()) {
+            type = (type + 1) % MOBS.length;
+            bossMode = false;
+            release();
+            say("Slayer type: " + NAMES[type]);
+        }
+        if (!toggle.isPressed()) return;
         enabled = !enabled;
         bossMode = false;
         world = mc.theWorld;
@@ -84,7 +101,7 @@ public class AutoSlayerMod {
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!(en instanceof EntityArmorStand)) continue;
             String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
-            if (name.endsWith(tag)) return nearestMob(en, 4.0);
+            if (name.endsWith(tag)) return nearestMob(en, 6.0);
         }
         return null;
     }
@@ -93,7 +110,7 @@ public class AutoSlayerMod {
         EntityLivingBase best = null;
         double bestDist = range;
         for (Entity en : mc.theWorld.loadedEntityList) {
-            if (!MOB.isInstance(en) || en.isDead || ((EntityLivingBase) en).getHealth() <= 0) continue;
+            if (!MOBS[type].isInstance(en) || en.isDead || ((EntityLivingBase) en).getHealth() <= 0) continue;
             if (Math.abs(en.posY - mc.thePlayer.posY) > 4) continue;
             double d = from.getDistanceToEntity(en);
             if (d < bestDist) { bestDist = d; best = (EntityLivingBase) en; }
