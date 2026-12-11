@@ -1,0 +1,158 @@
+package com.example.autoslayer;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.item.EntityArmorStand;
+import net.minecraft.entity.monster.EntityZombie;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.ChatComponentText;
+import net.minecraft.util.StringUtils;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.fml.client.registry.ClientRegistry;
+import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.common.event.FMLInitializationEvent;
+import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+import net.minecraftforge.fml.common.gameevent.InputEvent;
+import net.minecraftforge.fml.common.gameevent.TickEvent;
+import org.lwjgl.input.Keyboard;
+
+@Mod(modid = "autoslayer", version = "1.0", clientSideOnly = true)
+public class AutoSlayerMod {
+    // Settings
+    private static final Class<? extends EntityLivingBase> MOB = EntityZombie.class;
+    private static final String WEAPON = "Midas";                 // part of your weapon's name
+    private static final String HEAL_ITEM = "Wand of Atonement";  // part of your healing item's name
+    private static final float HEAL_BELOW = 0.6F;                 // heal under 60% health
+    private static final double RANGE = 20.0;
+
+    private final Minecraft mc = Minecraft.getMinecraft();
+    private final KeyBinding toggle = new KeyBinding("Toggle auto slayer", Keyboard.KEY_L, "Auto Slayer");
+    private boolean enabled, bossMode;
+    private Object world;
+    private int attackDelay, healDelay;
+
+    @Mod.EventHandler
+    public void init(FMLInitializationEvent e) {
+        ClientRegistry.registerKeyBinding(toggle);
+        MinecraftForge.EVENT_BUS.register(this);
+    }
+
+    @SubscribeEvent
+    public void onKey(InputEvent.KeyInputEvent e) {
+        if (mc.thePlayer == null || !toggle.isPressed()) return;
+        enabled = !enabled;
+        bossMode = false;
+        world = mc.theWorld;
+        release();
+        say(enabled ? "ON" : "OFF");
+    }
+
+    /** Main loop: runs 20 times a second. */
+    @SubscribeEvent
+    public void onTick(TickEvent.ClientTickEvent e) {
+        if (e.phase != TickEvent.Phase.START || !enabled) return;
+        if (mc.thePlayer == null || mc.theWorld != world || mc.thePlayer.getHealth() <= 0) {
+            enabled = false;
+            release();
+            return;
+        }
+        if (mc.currentScreen != null) { release(); return; }
+        if (attackDelay > 0) attackDelay--;
+        if (healDelay > 0) healDelay--;
+
+        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < HEAL_BELOW && healDelay == 0) {
+            heal();
+            return;
+        }
+
+        EntityLivingBase boss = findBoss();
+        if ((boss != null) != bossMode) {
+            bossMode = boss != null;
+            say(bossMode ? "Boss fight mode" : "Back to farming");
+        }
+
+        EntityLivingBase target = bossMode ? boss : nearestMob(mc.thePlayer, RANGE);
+        if (target == null) { release(); return; }
+        fight(target);
+    }
+
+    /** Finds your boss through its "Spawned by: <you>" name tag. */
+    private EntityLivingBase findBoss() {
+        String tag = "Spawned by: " + mc.thePlayer.getName();
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityArmorStand)) continue;
+            String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+            if (name.endsWith(tag)) return nearestMob(en, 4.0);
+        }
+        return null;
+    }
+
+    private EntityLivingBase nearestMob(Entity from, double range) {
+        EntityLivingBase best = null;
+        double bestDist = range;
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!MOB.isInstance(en) || en.isDead || ((EntityLivingBase) en).getHealth() <= 0) continue;
+            if (Math.abs(en.posY - mc.thePlayer.posY) > 4) continue;
+            double d = from.getDistanceToEntity(en);
+            if (d < bestDist) { bestDist = d; best = (EntityLivingBase) en; }
+        }
+        return best;
+    }
+
+    private void fight(EntityLivingBase t) {
+        int slot = findSlot(WEAPON);
+        if (slot >= 0) mc.thePlayer.inventory.currentItem = slot;
+
+        double dx = t.posX - mc.thePlayer.posX;
+        double dz = t.posZ - mc.thePlayer.posZ;
+        double dy = (t.posY + t.getEyeHeight() * 0.8) - (mc.thePlayer.posY + mc.thePlayer.getEyeHeight());
+        double flat = Math.sqrt(dx * dx + dz * dz);
+        mc.thePlayer.rotationYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90F;
+        mc.thePlayer.rotationPitch = (float) -Math.toDegrees(Math.atan2(dy, flat));
+
+        // Keep some distance from the boss, get closer to normal mobs
+        double stopAt = bossMode ? 2.7 : 2.0;
+        press(mc.gameSettings.keyBindForward, flat > stopAt);
+        press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
+
+        if (attackDelay == 0 && mc.thePlayer.getDistanceToEntity(t) <= 3.0 && mc.thePlayer.canEntityBeSeen(t)) {
+            mc.thePlayer.swingItem();
+            mc.playerController.attackEntity(mc.thePlayer, t);
+            attackDelay = bossMode ? 2 : 3; // ticks between hits
+        }
+    }
+
+    private void heal() {
+        int slot = findSlot(HEAL_ITEM);
+        healDelay = 140; // about 7 seconds; match your wand's heal duration
+        if (slot < 0) { say("No healing item in hotbar"); healDelay = 200; return; }
+        int previous = mc.thePlayer.inventory.currentItem;
+        mc.thePlayer.inventory.currentItem = slot;
+        // sendUseItem syncs the held slot to the server before using it
+        mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, mc.thePlayer.inventory.getCurrentItem());
+        mc.thePlayer.inventory.currentItem = previous;
+    }
+
+    private int findSlot(String part) {
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
+            if (s != null && StringUtils.stripControlCodes(s.getDisplayName()).contains(part)) return i;
+        }
+        return -1;
+    }
+
+    private void press(KeyBinding key, boolean down) {
+        KeyBinding.setKeyBindState(key.getKeyCode(), down);
+    }
+
+    private void release() {
+        press(mc.gameSettings.keyBindForward, false);
+        press(mc.gameSettings.keyBindJump, false);
+    }
+
+    private void say(String msg) {
+        mc.thePlayer.addChatMessage(new ChatComponentText("[AutoSlayer] " + msg));
+    }
+}
