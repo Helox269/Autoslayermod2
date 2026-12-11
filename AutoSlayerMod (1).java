@@ -11,6 +11,7 @@ import net.minecraft.entity.monster.EntitySpider;
 import net.minecraft.entity.monster.EntityZombie;
 import net.minecraft.entity.passive.EntityWolf;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.ItemSword;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.StringUtils;
 import net.minecraftforge.common.MinecraftForge;
@@ -29,8 +30,11 @@ public class AutoSlayerMod {
         EntityZombie.class, EntitySpider.class, EntityWolf.class, EntityEnderman.class, EntityBlaze.class
     };
     private static final String[] NAMES = {"Zombie", "Spider", "Wolf", "Enderman", "Blaze"};
-    private static final String WEAPON = "Midas";                 // part of your weapon's name
     private static final String HEAL_ITEM = "Wand of Atonement";  // part of your healing item's name
+    private static final String FIRE_WAND = "Fire Veil Wand";      // part of your fire wand's name
+    private static final String ORB = "Mana Flux";                // part of your power orb's name
+    private static final int WAND_COOLDOWN = 100;                 // ticks (100 = 5 seconds)
+    private static final int ORB_COOLDOWN = 600;                  // ticks (600 = 30 seconds)
     private static final float HEAL_BELOW = 0.6F;                 // heal under 60% health
     private static final double RANGE = 20.0;
 
@@ -40,7 +44,7 @@ public class AutoSlayerMod {
     private int type; // 0 = Zombie
     private boolean enabled, bossMode;
     private Object world;
-    private int attackDelay, healDelay;
+    private int attackDelay, healDelay, wandDelay, orbDelay;
 
     @Mod.EventHandler
     public void init(FMLInitializationEvent e) {
@@ -78,6 +82,8 @@ public class AutoSlayerMod {
         if (mc.currentScreen != null) { release(); return; }
         if (attackDelay > 0) attackDelay--;
         if (healDelay > 0) healDelay--;
+        if (wandDelay > 0) wandDelay--;
+        if (orbDelay > 0) orbDelay--;
 
         if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < HEAL_BELOW && healDelay == 0) {
             heal();
@@ -119,7 +125,7 @@ public class AutoSlayerMod {
     }
 
     private void fight(EntityLivingBase t) {
-        int slot = findSlot(WEAPON);
+        int slot = findSword();
         if (slot >= 0) mc.thePlayer.inventory.currentItem = slot;
 
         double dx = t.posX - mc.thePlayer.posX;
@@ -139,17 +145,50 @@ public class AutoSlayerMod {
             mc.playerController.attackEntity(mc.thePlayer, t);
             attackDelay = bossMode ? 2 : 3; // ticks between hits
         }
+
+        // Fire Veil Wand when the target is close, Mana Flux orb on its own timer
+        if (wandDelay == 0 && mc.thePlayer.getDistanceToEntity(t) <= 5.0) {
+            wandDelay = WAND_COOLDOWN;
+            useItem(FIRE_WAND);
+        }
+        if (orbDelay == 0) {
+            orbDelay = ORB_COOLDOWN;
+            useItem(ORB);
+        }
     }
 
     private void heal() {
-        int slot = findSlot(HEAL_ITEM);
         healDelay = 140; // about 7 seconds; match your wand's heal duration
-        if (slot < 0) { say("No healing item in hotbar"); healDelay = 200; return; }
+        if (!useItem(HEAL_ITEM)) { say("No healing item in hotbar"); healDelay = 200; }
+    }
+
+    /** Right-clicks the hotbar item whose name contains the given text. */
+    private boolean useItem(String part) {
+        int slot = findSlot(part);
+        if (slot < 0) return false;
         int previous = mc.thePlayer.inventory.currentItem;
         mc.thePlayer.inventory.currentItem = slot;
         // sendUseItem syncs the held slot to the server before using it
         mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, mc.thePlayer.inventory.getCurrentItem());
         mc.thePlayer.inventory.currentItem = previous;
+        return true;
+    }
+
+    /** Any sword works: keeps the sword you hold, otherwise takes the first sword in the hotbar. */
+    private int findSword() {
+        int held = mc.thePlayer.inventory.currentItem;
+        if (isSword(mc.thePlayer.inventory.getStackInSlot(held))) return held;
+        for (int i = 0; i < 9; i++) {
+            if (isSword(mc.thePlayer.inventory.getStackInSlot(i))) return i;
+        }
+        return -1;
+    }
+
+    private boolean isSword(ItemStack s) {
+        if (s == null || !(s.getItem() instanceof ItemSword)) return false;
+        String name = StringUtils.stripControlCodes(s.getDisplayName());
+        // Swords that are really your wands or orb don't count as weapons
+        return !name.contains(HEAL_ITEM) && !name.contains(FIRE_WAND) && !name.contains(ORB);
     }
 
     private int findSlot(String part) {
