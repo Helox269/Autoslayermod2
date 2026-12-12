@@ -22,11 +22,9 @@ jobs:
       - name: Join AutoSlayerMod parts
         run: |
           DEST="mdk/src/main/java/com/example/autoslayer/AutoSlayerMod.java"
-          if [ -f "mdk/src/main/java/com/example/autoslayer/AutoSlayerMod.part1.txt" ]; then
-            DIR="mdk/src/main/java/com/example/autoslayer"
-          else
-            DIR="."
-          fi
+          mkdir -p "$(dirname "$DEST")"
+          P1="$(find . -name 'AutoSlayerMod.part1.txt' | head -n 1)"
+          DIR="$(dirname "$P1")"
           cat "$DIR/AutoSlayerMod.part1.txt" "$DIR/AutoSlayerMod.part2.txt" "$DIR/AutoSlayerMod.part3.txt" "$DIR/AutoSlayerMod.part4.txt" > "$DEST"
           echo "Joined 4 parts from $DIR -> $DEST ($(wc -l < "$DEST") lines)"
 
