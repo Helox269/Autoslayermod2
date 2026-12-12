@@ -130,7 +130,7 @@ public class AutoSlayerMod {
     // Self-learning: tuned after every boss fight and saved in .minecraft/config/autoslayer.properties
     private static final int[] ATTACK_DELAYS = {1, 2, 3};
     private float healBelow = HEAL_BELOW;
-    private int delayIdx = 1;
+    private int delayIdx = 0;
     private final long[] fightTime = new long[3]; // ticks the last boss took per attack speed, 0 = not tried yet
     private boolean inFight;
     private long tickCounter, fightStart;
@@ -281,7 +281,6 @@ public class AutoSlayerMod {
             if (!dungeonMode) { enabled = false; release(); return; }
             world = mc.theWorld;
         }
-        ensureProfile();
         if (sessionStart == 0) sessionStart = System.currentTimeMillis();
         if (mc.thePlayer.getHealth() <= 0) {
             if (inFight) {
@@ -386,6 +385,8 @@ public class AutoSlayerMod {
             }
         }
         if (mini) lastMiniTick = tickCounter;
+        // Select memory only after scanning the boss tag: T3 and T4 must never share learned HP phases.
+        ensureProfile();
         if (bossMode && boss != null) brainTick(boss); // watch it every tick, even while dodging or healing
 
         if (escapeTicks > 0) {
@@ -684,8 +685,10 @@ public class AutoSlayerMod {
     // ---- Memory: one profile per boss type / dungeon floor, saved in .minecraft/config/autoslayer/ ----
 
     private String currentKey() {
-        if (minibossMode && !dungeonMode) return "miniboss-" + NAMES[type];
-        return dungeonMode ? FLOORS[floorIdx] : NAMES[type];
+        if (dungeonMode) return FLOORS[floorIdx] + "-stable-v3";
+        if (minibossMode) return "miniboss-" + NAMES[type] + "-stable-v3";
+        // Separate tiers: a dangerous T4 Voidgloom HP phase must not affect T3.
+        return NAMES[type] + "-T" + questTier + "-stable-v3";
     }
 
     private File profileFile(String key) {
@@ -709,7 +712,7 @@ public class AutoSlayerMod {
 
     private void resetLearning() {
         healBelow = HEAL_BELOW;
-        delayIdx = 1;
+        delayIdx = 0;
         bigHitSize = 0;
         Arrays.fill(fightTime, 0L);
         Arrays.fill(hitCounts, 0);
@@ -829,7 +832,7 @@ public class AutoSlayerMod {
             pr.load(in);
             in.close();
             healBelow = Float.parseFloat(pr.getProperty("healBelow", String.valueOf(healBelow)));
-            delayIdx = Integer.parseInt(pr.getProperty("delayIdx", String.valueOf(delayIdx)));
+            delayIdx = Math.max(0, Math.min(ATTACK_DELAYS.length - 1, Integer.parseInt(pr.getProperty("delayIdx", String.valueOf(delayIdx)))));
             for (int i = 0; i < fightTime.length; i++) fightTime[i] = Long.parseLong(pr.getProperty("time" + i, "0"));
             parseI(pr.getProperty("hits", ""), hitCounts);
             parseI(pr.getProperty("iv", ""), intervalCounts);
@@ -1072,7 +1075,7 @@ public class AutoSlayerMod {
 
     /** One pass over the name tags around the boss gives both its health text and its tag fingerprint. */
     private void scanTags(EntityLivingBase boss) {
-        if (tagScanTick == tickCounter) return;
+        if (tickCounter - tagScanTick < 5) return;
         tagScanTick = tickCounter;
         TreeSet<String> set = new TreeSet<String>();
         double frac = -1;
@@ -1445,12 +1448,13 @@ public class AutoSlayerMod {
         predictedState = bestState;
         // Only trust a sequence after at least 3 observations and 65% agreement.
         // Still/wind-up, dash and teleport are treated as danger signals.
-        if (total >= 3 && bestState >= 0 && bestCount * 100 >= total * 65
-                && (bestState == S_STILL || bestState == S_DASH || bestState == S_TELEPORT)
-                && tickCounter - lastSequencePrediction >= 40) {
-            lastSequencePrediction = tickCounter;
-            signal("PREDICT:" + STATES[prevState] + ">" + STATES[bState] + ">" + STATES[bestState]);
-            predictedAttack("Learned movement sequence predicts " + STATES[bestState]);
+        if (total >= 3 && bestState >= 0 && bestCount * 100 >= total * 65) {
+            // Keep the prediction for the HUD/learning log only. Movement-state guesses
+            // are not reliable enough to trigger a full retreat by themselves.
+            if (tickCounter - lastSequencePrediction >= 100) {
+                lastSequencePrediction = tickCounter;
+                signal("OBSERVED:" + STATES[prevState] + ">" + STATES[bState] + ">" + STATES[bestState]);
+            }
         }
     }
 
@@ -1598,12 +1602,14 @@ public class AutoSlayerMod {
         int bossPct = (int) Math.round(Math.max(0.0, lastBossFrac) * 100);
         List<String> notes = new ArrayList<String>();
         // If the last observed boss HP was around the lethal phase, learn to escape earlier next attempt.
-        if (tagHp > 0 && tagMaxHp > 0) {
-            double lead = Math.max(3000000.0, tagMaxHp * 0.06); // at least 3M or 6% of boss max HP
+        if (tagHp > 0 && tagMaxHp > 0 && d2 >= 0.35) {
+            // Learn an absolute-HP warning only when the death followed a genuine burst.
+            // A random death must not teach a bogus phase and ruin later attempts.
+            double lead = Math.max(2000000.0, tagMaxHp * 0.04);
             double saferTrigger = Math.min(tagMaxHp, tagHp + lead);
             if (learnedBurstHp < 0 || saferTrigger > learnedBurstHp) {
                 learnedBurstHp = saferTrigger;
-                notes.add("escape before boss reaches " + Math.round(learnedBurstHp / 1000000.0) + "M HP");
+                notes.add("burst warning learned: prepare before " + Math.round(learnedBurstHp / 1000000.0) + "M HP");
             }
         }
         String cause;
