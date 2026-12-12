@@ -1,7 +1,10 @@
 package com.example.autoslayer;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiChat;
+import net.minecraft.client.gui.GuiIngameMenu;
 import net.minecraft.client.gui.inventory.GuiChest;
+import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
@@ -37,9 +40,6 @@ import net.minecraft.util.ScreenShotHelper;
 import net.minecraft.util.StringUtils;
 import net.minecraft.util.Vec3;
 import net.minecraftforge.common.MinecraftForge;
-import net.minecraft.command.CommandBase;
-import net.minecraft.command.ICommandSender;
-import net.minecraftforge.client.ClientCommandHandler;
 import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.fml.client.registry.ClientRegistry;
@@ -67,7 +67,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "2.3", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "2.2", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -96,7 +96,7 @@ public class AutoSlayerMod {
     private EntityLivingBase lastTarget;                // to count normal mob kills for the speed readout
     private int mobKills;
     private int mana = -1, maxMana = -1;                // read from the action bar
-    private boolean debugItems = false;                  // say "Used <item>" in chat so you can check the timing
+    private boolean debugItems = true;                  // say "Used <item>" in chat so you can check the timing
     private int questGuiTicks, questClickDelay;         // while > 0 the bot may click through the slayer menu
     private int questAttempts;                       // commands sent without a confirmation
     private long questRetryAt;                      // resend the command if no confirmation by then
@@ -106,6 +106,7 @@ public class AutoSlayerMod {
     private String healPotion = "Healing";          // part of your backup healing potion's name
     private int healDelayTicks = 140;               // ticks the heal is considered active (140 = 7s)
     private int potionDelay;                        // ticks between backup-potion uses
+    private int swapSwordDelay;                     // ticks between backup-sword swaps
     private int pendingRestoreSlot = -1;            // hotbar slot to restore after a utility item was used
     private int pendingRestoreTicks;
     private int idleTicks;                          // ticks spent with no target (anti-AFK drift)
@@ -121,14 +122,23 @@ public class AutoSlayerMod {
     private int consecutiveDeaths;
     private long lastNoHealAlertTick = -10000;
     private int beaconClickDelay;
-    // v23: item cooldown learning, safety pause, dump key
-    private String lastUsedItem = "";
-    private long lastUsedTick = -1000;
-    private boolean safetyPauseOnChat = true;
+    // v22: auto sell, scoreboard quest sync, dump key, stray menu closer
+    private boolean autoSell = false;                   // sell the inventory when it is full (needs the sell menu: Booster Cookie)
+    private String sellCommand = "/trades";             // opens the sell menu. "use:Item Name" right-clicks a hotbar item instead
+    private int sellFreeSlots = 1;                      // sell when this many (or fewer) inventory slots are free
+    private String sellProtect = "booster cookie,skyblock menu,pet,wither key,blood key,dungeon key";   // name parts that are NEVER sold
+    private int sellGuiTicks, sellClickDelay, sellCount, sellFails, sellTotal, lastSellSlot = -1;
+    private boolean sellOpened;
+    private long sellRetryAt;
+    private final Map<Integer, Integer> sellTries = new HashMap<Integer, Integer>();
+    private String[] sellProtectParts = new String[0];
+    private String sellProtectSource = null;
+    private boolean syncTypeFromScoreboard = true;      // follow the slayer type shown on the scoreboard
+    private boolean questSeenOnBoard;                   // the scoreboard has shown a "Slayer Quest" line at least once
+    private int strayGuiTicks;
     private String lastActionBar = "";
     private final java.util.LinkedList<String> chatLog = new java.util.LinkedList<String>();
     private final KeyBinding dumpKey = new KeyBinding("Dump game text to file", Keyboard.KEY_G, "Auto Slayer");
-    private static final Pattern COOLDOWN_PATTERN = Pattern.compile("cooldown[^0-9]*([0-9]+)\s*s", Pattern.CASE_INSENSITIVE);
     private int iceCooldown = 100;                  // ticks (100 = 5 seconds)
     private int wandCooldown = 100;                 // ticks (100 = 5 seconds)
     private int orbCooldown = 600;                  // ticks (600 = 30 seconds)
@@ -295,7 +305,12 @@ public class AutoSlayerMod {
     private long beaconScanTick = -1;
     private boolean laser66Done, laser33Done;
     private final java.util.Set<BlockPos> ignoredBeacons = new java.util.HashSet<BlockPos>();
-    private int errorStreak, sessionKills;
+    private int errorStreak, sessionKills, sessionDeaths;
+    private EntityLivingBase lastSeenBoss;   // the boss of the current fight, to tell a kill from a boss that just vanished
+    private boolean questCompleteSeen;
+    private Object joinWorld;                // the world we were in when the join command was sent
+    private long lastTankSay;
+    private EntityLivingBase tagBossRef;
     private boolean deathHandled;          // the death was already processed (the death screen lasts many ticks)
     private int closeGuiDelay, guiOpenTicks;
     private long sessionStart, sessionFightTicks, respawnAtMs, dungeonCheckAt, tagScanTick = -1;
@@ -323,14 +338,15 @@ public class AutoSlayerMod {
     @Mod.EventHandler
     public void init(FMLInitializationEvent e) {
         loadSettings();
+        loadState();
         ClientRegistry.registerKeyBinding(toggle);
         ClientRegistry.registerKeyBinding(next);
         ClientRegistry.registerKeyBinding(dungeonKey);
         ClientRegistry.registerKeyBinding(floorKey);
         ClientRegistry.registerKeyBinding(infoKey);
         ClientRegistry.registerKeyBinding(dumpKey);
+        // On a phone the game loses focus whenever you switch apps; the pause menu would then freeze the bot
         if (mc.gameSettings != null) mc.gameSettings.pauseOnLostFocus = false;
-        ClientCommandHandler.instance.registerCommand(new AutoSlayerCommand());
         MinecraftForge.EVENT_BUS.register(this);
     }
 
@@ -345,10 +361,12 @@ public class AutoSlayerMod {
             activeBeacon = null;
             release();
             say("Slayer type: " + NAMES[type]);
+            saveState();
         }
         if (floorKey.isPressed()) {
             floorIdx = (floorIdx + 1) % FLOORS.length;
             say("Dungeon floor: " + FLOORS[floorIdx]);
+            saveState();
         }
         if (dungeonKey.isPressed()) {
             dungeonMode = !dungeonMode;
@@ -380,7 +398,7 @@ public class AutoSlayerMod {
             dungeonStallTicks = 0;
             dungeonJoinRetries = 0;
             say("Dungeon loop " + (dungeonMode ? "ON, floor " + FLOORS[floorIdx] : "OFF"));
-            if (dungeonMode) checkEquipment();
+            if (dungeonMode) { startSession(); checkEquipment(); }
         }
         if (infoKey.isPressed()) showStrategy();
         if (dumpKey.isPressed()) dumpWorld();
@@ -402,7 +420,7 @@ public class AutoSlayerMod {
         consecutiveDeaths = 0;
         beaconClickDelay = 0;
         world = mc.theWorld;
-        if (enabled) snapshotExistingBeacons();
+        if (enabled) { snapshotExistingBeacons(); startSession(); }
         release();
         say(enabled ? "ON" : "OFF");
         if (enabled) checkEquipment();
@@ -491,7 +509,7 @@ public class AutoSlayerMod {
             // The bot must never be stuck behind a menu it opened itself (loot screen, slayer menu that did not match)
             guiOpenTicks++;
             if (closeGuiDelay > 0 && --closeGuiDelay == 0) { closeChestGui(); return; }
-            boolean botOpened = questGuiTicks > 0 || questRequested || needFreeChest || closeGuiDelay > 0 || (dungeonMode && !dungeonStarted);
+            boolean botOpened = questGuiTicks > 0 || sellGuiTicks > 0 || questRequested || needFreeChest || closeGuiDelay > 0 || (dungeonMode && !dungeonStarted);
             if (botOpened && guiOpenTicks > 300) { closeChestGui(); return; }
         } else {
             guiOpenTicks = 0;
@@ -501,13 +519,25 @@ public class AutoSlayerMod {
             if (mc.currentScreen instanceof GuiChest) { handleQuestGui(); return; }
             questGuiTicks--;
         }
+        if (sellGuiTicks > 0) {   // auto sell: the sell menu is open (or we are waiting for it to open)
+            if (mc.currentScreen instanceof GuiChest) { handleSellGui(); return; }
+            if (--sellGuiTicks <= 0) endSellWaiting();
+        }
         if (dungeonMode && dungeonAutoFreeChest && needFreeChest && mc.currentScreen instanceof GuiChest) {
             if (handleFreeChestGui()) return;
         }
         if (dungeonMode && dungeonAutoReady && mc.currentScreen instanceof GuiChest) {
             if (handleDungeonReadyGui()) return;
         }
-        if (mc.currentScreen != null) { release(); return; }
+        if (mc.currentScreen != null) {
+            release();
+            // a stray menu (pause menu, beacon, anvil, inventory) must never freeze the bot for good
+            boolean yours = mc.currentScreen instanceof GuiChest || mc.currentScreen instanceof GuiChat
+                    || mc.currentScreen instanceof GuiIngameMenu || mc.currentScreen instanceof GuiInventory;
+            if (!yours && ++strayGuiTicks > 60) { strayGuiTicks = 0; mc.displayGuiScreen(null); }
+            return;
+        }
+        strayGuiTicks = 0;
         if (autoQuest && !dungeonMode && mc.thePlayer.getHealth() > 0
                 && !questActive && (!questRequested || System.currentTimeMillis() >= questRetryAt)) {
             takeQuest();   // dead by a T4 boss -> T4 quest again, dead by T3 -> T3, and so on
@@ -520,6 +550,7 @@ public class AutoSlayerMod {
         if (aotvDelay > 0) aotvDelay--;
         if (itemUseDelay > 0) itemUseDelay--;
         if (potionDelay > 0) potionDelay--;
+        if (swapSwordDelay > 0) swapSwordDelay--;
         // Restore the previously held hotbar slot 2 ticks after a utility item was used, so the
         // server's held-item-change packet can't overtake the use packet and fire the wrong item.
         if (pendingRestoreTicks > 0) {
@@ -533,6 +564,7 @@ public class AutoSlayerMod {
         if (tickCounter % 600 == 0) abilityCache.clear();
         if (tickCounter % 20 == 0) {
             refreshMinibossCache();
+            if (tickCounter % 40 == 0 && !dungeonMode) syncQuestFromScoreboard();
             if (stopAfterMinutes > 0 && sessionStart > 0
                     && System.currentTimeMillis() - sessionStart >= stopAfterMinutes * 60000L) {
                 stopBot("time limit reached (" + stopAfterMinutes + "m)");   // stops even between fights
@@ -579,7 +611,8 @@ public class AutoSlayerMod {
         boolean targetChanged = (boss != null) != bossMode || (boss != null && mini != minibossMode);
         if (targetChanged) {
             if (inFight && bossMode) {
-                learn(false);
+                if (fightLooksWon()) learn(false);
+                else { inFight = false; say("Boss left without dying: fight not counted"); }
             }
             bossMode = boss != null;
             minibossMode = mini;   // a real boss is never a mini-boss; a mini-boss gets its own learned strategy
@@ -621,6 +654,7 @@ public class AutoSlayerMod {
                 Arrays.fill(fightCellDmg, 0);
                 Arrays.fill(fightPhaseDmg, 0);
                 Arrays.fill(dmgHist, 0);
+                questCompleteSeen = false;
                 lastPredictTick = -1000;
                 lastTankTick = -1000;
                 wandDelay = 0;   // open the fight with everything off cooldown
@@ -647,11 +681,12 @@ public class AutoSlayerMod {
         if (mini) lastMiniTick = tickCounter;
         // Select memory only after scanning the boss tag: T3 and T4 must never share learned HP phases.
         ensureProfile();
+        if (boss != null) lastSeenBoss = boss;
         if (bossMode && boss != null) brainTick(boss); // watch it every tick, even while dodging or healing
 
         // Always check healing FIRST (both HP threshold AND incoming 1-second DPS spike)
         float curHpFrac = mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth());
-        float hpThreshold = bossMode ? Math.min(0.9F, healLine() + 0.1F) : healBelow;
+        float hpThreshold = bossMode ? Math.min(0.9F, healLine() + 0.1F) : Math.min(healBelow, HEAL_BELOW);
         float dpsDrop1s = hpOld > hpNow ? (hpOld - hpNow) / Math.max(1F, mc.thePlayer.getMaxHealth()) : 0F;
         boolean heavyIncoming = dpsDrop1s >= 0.22F && curHpFrac < 0.85F;
         if ((curHpFrac < hpThreshold || heavyIncoming) && healDelay == 0) {
@@ -664,7 +699,7 @@ public class AutoSlayerMod {
         // Runs during any real boss fight OR anytime Enderman slayer (type == 3) is active,
         // so it still catches beacons even if the server's boss nametag format didn't trigger bossMode.
         if (pickBeacons && !dungeonMode && ((bossMode && !minibossMode) || type == 3)) {
-            BlockPos beacon = findBossBeacon(boss != null ? boss : mc.thePlayer);
+            BlockPos beacon = findBossBeacon(boss != null ? boss : mc.thePlayer, bossMode && !minibossMode);
             if (beacon != null) {
                 goToBeacon(beacon);
                 return;
@@ -734,6 +769,11 @@ public class AutoSlayerMod {
             }
         }
 
+        if (!bossMode && sellDue() && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) > 0.5F
+                && nearestMob(mc.thePlayer, 4.5) == null) {   // inventory full and nothing is hitting us: sell now
+            startSell();
+            return;
+        }
         EntityLivingBase target = bossMode ? boss : nearestMob(mc.thePlayer, RANGE);
         if (lastTarget != null && lastTarget != target && lastTarget.isDead && !bossMode) mobKills++;
         lastTarget = target;
@@ -874,3 +914,30 @@ public class AutoSlayerMod {
         }
         return false;
     }
+
+    /** Finds a mini-boss by the name tag parts configured in settings.properties. */
+    private EntityLivingBase findMiniboss() {
+        if (dungeonMode || minibossNames.isEmpty()) {
+            cachedMiniboss = null;
+            return null;
+        }
+        if (cachedMiniboss != null) {
+            if (!cachedMiniboss.isDead && cachedMiniboss.getHealth() > 0 && cachedMiniboss.worldObj == mc.theWorld) {
+                return cachedMiniboss;
+            }
+            cachedMiniboss = null;
+        }
+        if (tickCounter % 5 != 0) return null;
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+            String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+            if (!isMinibossTagged(name)) continue;
+            EntityLivingBase mb = resolveTaggedMob(en);
+            if (mb != null) {
+                cachedMiniboss = mb;
+                return mb;
+            }
+        }
+        return null;
+    }
+
