@@ -2,7 +2,6 @@ name: Build Forge 1.8.9 Mod
 
 on:
   push:
-  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -19,21 +18,62 @@ jobs:
           distribution: temurin
           java-version: '8'
 
-      - name: Fix old Forge Maven URL
-        run: sed -i 's#http://files.minecraftforge.net/maven#https://maven.minecraftforge.net/#' build.gradle
+      - name: Download Forge MDK
+        run: |
+          V=1.8.9-11.15.1.2318-1.8.9
+          curl -fL -o mdk.zip "https://maven.minecraftforge.net/net/minecraftforge/forge/$V/forge-$V-mdk.zip"
+          unzip -q mdk.zip -d mdk
+          rm -rf mdk/src/main/java
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew
+      - name: Copy Java files
+        run: |
+          count=0
+          while IFS= read -r -d '' f; do
+            pkg=$(sed -n 's/^[[:space:]]*package[[:space:]]*\([A-Za-z0-9_.]*\);.*/\1/p' "$f" | head -n 1)
+            cls=$(sed -n 's/.*public[[:space:]]*class[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$f" | head -n 1)
+            if [ -z "$pkg" ] || [ -z "$cls" ]; then
+              echo "Skipping $f"
+              continue
+            fi
+            dest="mdk/src/main/java/$(echo "$pkg" | tr . /)"
+            mkdir -p "$dest"
+            cp "$f" "$dest/$cls.java"
+            echo "Added $cls"
+            count=$((count+1))
+          done < <(find . -name '*.java' ! -path './mdk/*' ! -name 'ExampleMod.java' -print0)
+          if [ "$count" -eq 0 ] && ! ls AutoSlayerMod.part*.txt >/dev/null 2>&1; then
+            echo "No Java mod file found in the repository"
+            exit 1
+          fi
 
-      - name: Set up Forge workspace
-        run: ./gradlew setupCIWorkspace --stacktrace
+      - name: Join AutoSlayerMod parts
+        run: |
+          if ls AutoSlayerMod.part*.txt >/dev/null 2>&1; then
+            d=mdk/src/main/java/com/example/autoslayer
+            mkdir -p "$d"
+            cat AutoSlayerMod.part*.txt > "$d/AutoSlayerMod.java"
+            echo "Joined $(ls AutoSlayerMod.part*.txt | wc -l) parts into AutoSlayerMod.java: $(wc -l < "$d/AutoSlayerMod.java") lines"
+            tail -n 1 "$d/AutoSlayerMod.java"
+          else
+            echo "No AutoSlayerMod.part*.txt files, using the plain .java file"
+          fi
 
       - name: Build mod
-        run: ./gradlew build --stacktrace
+        working-directory: mdk
+        run: |
+          sed -i 's#http://files.minecraftforge.net/maven#https://maven.minecraftforge.net/#' build.gradle
+          chmod +x gradlew
+          ./gradlew setupCIWorkspace --stacktrace
+          set +e
+          ./gradlew build --stacktrace 2>&1 | tee ../build.log
+          rc=${PIPESTATUS[0]}
+          # show every compile error at the top of the run page (line numbers are of the joined file)
+          grep -E '\.java:[0-9]+: error:' ../build.log | sed -E 's#.*/([A-Za-z0-9_]+\.java):([0-9]+): error: (.*)#::error title=Compile error::\1 line \2: \3#' | head -n 20
+          exit $rc
 
       - name: Upload jar
         uses: actions/upload-artifact@v7
         with:
           name: forge-mod
-          path: build/libs/*.jar
+          path: mdk/build/libs/*.jar
           if-no-files-found: error
