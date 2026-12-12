@@ -52,6 +52,8 @@ public class AutoSlayerMod {
     private static final String AOTV = "Aspect of the Void";    // part of your teleport item's name
     private static final double AOTV_DISTANCE = 14.0;             // teleport when the target is farther than this
     private static final int AOTV_COOLDOWN = 20;                  // ticks between teleports (20 = 1 second)
+    private static final String ICE_WAND = "Ice Spray Wand";      // part of your ice wand's name
+    private static final int ICE_COOLDOWN = 100;                  // ticks (100 = 5 seconds)
     private static final int WAND_COOLDOWN = 100;                 // ticks (100 = 5 seconds)
     private static final int ORB_COOLDOWN = 600;                  // ticks (600 = 30 seconds)
     // Dungeon loop: CHECK these on FakePixel, they are Hypixel's defaults
@@ -102,7 +104,7 @@ public class AutoSlayerMod {
     private long tickCounter, fightStart;
     private float minFrac = 1F;
     private int bossKills, deaths;
-    private int swordDelay, sneakDelay, sneakTicks;
+    private int swordDelay, sneakDelay, sneakTicks, iceDelay;
     private int floorIdx, dungeonDelay;
 
     @Mod.EventHandler
@@ -175,6 +177,7 @@ public class AutoSlayerMod {
         if (aotvDelay > 0) aotvDelay--;
         tickCounter++;
         if (swordDelay > 0) swordDelay--;
+        if (iceDelay > 0) iceDelay--;
         if (sneakDelay > 0) sneakDelay--;
         if (sneakTicks > 0) {
             press(mc.gameSettings.keyBindSneak, true);
@@ -183,12 +186,21 @@ public class AutoSlayerMod {
         if (inFight) minFrac = Math.min(minFrac, mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth());
         if (dungeonMode && handleDungeon()) return;
 
-        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < healBelow && healDelay == 0) {
+        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < (bossMode ? Math.min(0.9F, healBelow + 0.1F) : healBelow) && healDelay == 0) {
             heal();
             return;
         }
         if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < LOW_HP_STOP) {
-            release(); // too low: stand still until healing or regen brings you back up
+            release();
+            // Too low: run away from the nearest enemy while healing and regen bring you back up
+            EntityLivingBase threat = nearestMob(mc.thePlayer, 12.0);
+            if (threat != null) {
+                double rx = threat.posX - mc.thePlayer.posX;
+                double rz = threat.posZ - mc.thePlayer.posZ;
+                mc.thePlayer.rotationYaw = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
+                press(mc.gameSettings.keyBindForward, true);
+                press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
+            }
             return;
         }
 
@@ -435,6 +447,12 @@ public class AutoSlayerMod {
             sneakTicks = SNEAK_TICKS;
         }
 
+        // Ice Spray Wand freezes the target
+        if (iceDelay == 0 && reach <= 8.0) {
+            iceDelay = ICE_COOLDOWN;
+            useItem(ICE_WAND);
+        }
+
         // Fire Veil Wand when the target is close, Mana Flux orb on its own timer
         if (wandDelay == 0 && mc.thePlayer.getDistanceToEntity(t) <= 5.0) {
             wandDelay = WAND_COOLDOWN;
@@ -480,7 +498,7 @@ public class AutoSlayerMod {
         if (s == null || !(s.getItem() instanceof ItemSword)) return false;
         String name = StringUtils.stripControlCodes(s.getDisplayName());
         // Swords that are really your wands or orb don't count as weapons
-        return !name.contains(HEAL_ITEM) && !name.contains(FIRE_WAND) && !name.contains(ORB) && !name.contains(AOTV);
+        return !name.contains(HEAL_ITEM) && !name.contains(FIRE_WAND) && !name.contains(ORB) && !name.contains(AOTV) && !name.contains(ICE_WAND);
     }
 
     /** True if the item's description has the marker (like RIGHT CLICK) and no teleport. */
