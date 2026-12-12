@@ -36,6 +36,8 @@ import org.lwjgl.input.Keyboard;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -46,23 +48,23 @@ import java.util.Properties;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-@Mod(modid = "autoslayer", version = "1.0", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "2.0", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
         EntityZombie.class, EntitySpider.class, EntityWolf.class, EntityEnderman.class, EntityBlaze.class
     };
     private static final String[] NAMES = {"Zombie", "Spider", "Wolf", "Enderman", "Blaze"};
-    private static final String HEAL_ITEM = "Wand of Atonement";  // part of your healing item's name
-    private static final String FIRE_WAND = "Fire Veil Wand";      // part of your fire wand's name
-    private static final String ORB = "Mana Flux";                // part of your power orb's name
-    private static final String AOTV = "Aspect of the Void";    // part of your teleport item's name
-    private static final double AOTV_DISTANCE = 14.0;             // teleport when the target is farther than this
-    private static final int AOTV_COOLDOWN = 20;                  // ticks between teleports (20 = 1 second)
-    private static final String ICE_WAND = "Ice Spray Wand";      // part of your ice wand's name
-    private static final int ICE_COOLDOWN = 100;                  // ticks (100 = 5 seconds)
-    private static final int WAND_COOLDOWN = 100;                 // ticks (100 = 5 seconds)
-    private static final int ORB_COOLDOWN = 600;                  // ticks (600 = 30 seconds)
+    private String healItem = "Wand of Atonement";  // part of your healing item's name
+    private String fireWand = "Fire Veil Wand";      // part of your fire wand's name
+    private String orbItem = "Mana Flux";                // part of your power orb's name
+    private String aotvItem = "Aspect of the Void";    // part of your teleport item's name
+    private double aotvDistance = 14.0;             // teleport when the target is farther than this
+    private int aotvCooldown = 20;                  // ticks between teleports (20 = 1 second)
+    private String iceWand = "Ice Spray Wand";      // part of your ice wand's name
+    private int iceCooldown = 100;                  // ticks (100 = 5 seconds)
+    private int wandCooldown = 100;                 // ticks (100 = 5 seconds)
+    private int orbCooldown = 600;                  // ticks (600 = 30 seconds)
     // Dungeon loop: CHECK these on FakePixel, they are Hypixel's defaults
     private static final String[] FLOORS = {
         "catacombs_floor_one", "catacombs_floor_two", "catacombs_floor_three", "catacombs_floor_four",
@@ -71,9 +73,9 @@ public class AutoSlayerMod {
         "master_catacombs_floor_four", "master_catacombs_floor_five", "master_catacombs_floor_six",
         "master_catacombs_floor_seven"
     };
-    private static final String JOIN_COMMAND = "/joindungeon %s"; // %s = floor name
-    private static final String DUNGEON_TEXT = "The Catacombs";   // shown on the scoreboard inside a dungeon
-    private static final String RUN_END_TEXT = "Team Score";      // chat line when a run ends
+    private String joinCommand = "/joindungeon %s"; // %s = floor name
+    private String dungeonText = "The Catacombs";   // shown on the scoreboard inside a dungeon
+    private String runEndText = "Team Score";      // chat line when a run ends
     // Item abilities are found by reading the item's description (lore)
     private static final String RIGHT_CLICK_TEXT = "RIGHT CLICK";  // sword ability marker
     private static final String SNEAK_TEXT = "SNEAK";              // armor ability marker
@@ -141,13 +143,61 @@ public class AutoSlayerMod {
     private final float[] hpHist = new float[20]; // health over the last second
     private int floorIdx, dungeonDelay;
 
+    // ---- Boss brain: learns where the boss hurts you, how it moves, and what it does before big attacks ----
+    private static final String[] STATES = {"CHASE", "RETREAT", "STILL", "DASH", "AIR", "TELEPORT", "CIRCLE"};
+    private static final int S_CHASE = 0, S_RETREAT = 1, S_STILL = 2, S_DASH = 3, S_AIR = 4, S_TELEPORT = 5, S_CIRCLE = 6;
+    private static final String[] SECTORS = {"front", "front-right", "right", "back-right", "back", "back-left", "left", "front-left"};
+    private static final int CELLS = 24;                 // 8 directions around the boss x 3 distance bands
+    private static final double DASH_MOVE = 1.8;         // blocks the boss covers in 3 ticks to count as a dash
+    private static final double TELEPORT_MOVE = 4.0;     // blocks in 3 ticks to count as a teleport
+    private static final int STILL_TICKS = 10;           // boss standing still this long = winding up
+    private static final int GOAL_REFRESH = 40;          // re-pick the best place to stand every 2 seconds
+    private static final double PRIOR_TIME = 200.0;      // how much a new spot is trusted before real data (ticks)
+    private static final int MIN_MEMORY_TICKS = 600;     // boss time needed before positioning follows memory
+    private final KeyBinding infoKey = new KeyBinding("Show learned strategy", Keyboard.KEY_K, "Auto Slayer");
+    private final double[] cellDmg = new double[CELLS];   // damage taken (share of max health) per spot
+    private final double[] cellTime = new double[CELLS];  // ticks spent per spot
+    private final double[] stateDmg = new double[7];      // damage taken while the boss was in each movement state
+    private final double[] stateTicks = new double[7];
+    private final int[] trans = new int[49];              // movement state -> next state counts
+    private final double[] bxHist = new double[4], bzHist = new double[4];
+    private int bState = S_CIRCLE, prevState = S_CIRCLE, stateAge, lastEvent = -1;
+    private int airTicks, stillTicks, histN, lastCell, goalCell = -1, goalTicks;
+    private double bpy, relAngle, radialAvg;
+    private float lastHp = -1F;
+    private long totalFightTicks;
+    private String profileKey = "";
+    // Death post-mortem: what the bot changes about its own play after dying to a boss
+    private int caution, winStreak, dmgIdx, escapeExtra;
+    private float tankExtra;
+    private boolean kiteNoHeal;
+    private long lastPredictTick = -1000, lastTankTick = -1000;
+    private final double[] phaseCare = new double[4];            // extra healing margin per quarter of boss health
+    private final double[] cellPenalty = new double[CELLS];      // spots to avoid, set by deaths
+    private final double[] fightCellDmg = new double[CELLS];     // damage per spot in the current fight
+    private final double[] fightPhaseDmg = new double[4];
+    private final double[] dmgHist = new double[60];             // damage taken in each of the last 3 seconds
+    private final List<String> deathLog = new ArrayList<String>();
+    // v2 extras
+    private boolean autoRespawn = true, showHud = true;
+    private int errorStreak, sessionKills;
+    private long sessionStart, sessionFightTicks, respawnAtMs, dungeonCheckAt, tagScanTick = -1;
+    private boolean inDungeonCache;
+    private EntityLivingBase cachedBoss;
+    private double tagFrac = -1;
+    private String tagStr = "";
+    private final Map<String, Boolean> abilityCache = new HashMap<String, Boolean>();
+    // Chat from other players is not a boss sign ("[MVP+] Steve: hi"); boss lines start with [BOSS]
+    private static final Pattern PLAYER_CHAT = Pattern.compile("^(Party > |Guild > |Co-op > |From |To )?(\\[[^\\]]{1,24}\\] ?)*[A-Za-z0-9_]{3,16}: ");
+
     @Mod.EventHandler
     public void init(FMLInitializationEvent e) {
+        loadSettings();
         ClientRegistry.registerKeyBinding(toggle);
-        loadLearning();
         ClientRegistry.registerKeyBinding(next);
         ClientRegistry.registerKeyBinding(dungeonKey);
         ClientRegistry.registerKeyBinding(floorKey);
+        ClientRegistry.registerKeyBinding(infoKey);
         MinecraftForge.EVENT_BUS.register(this);
     }
 
@@ -175,6 +225,7 @@ public class AutoSlayerMod {
             release();
             say("Dungeon loop " + (dungeonMode ? "ON, floor " + FLOORS[floorIdx] : "OFF"));
         }
+        if (infoKey.isPressed()) showStrategy();
         if (!toggle.isPressed()) return;
         dungeonMode = false;
         enabled = !enabled;
@@ -188,6 +239,18 @@ public class AutoSlayerMod {
     @SubscribeEvent
     public void onTick(TickEvent.ClientTickEvent e) {
         if (e.phase != TickEvent.Phase.START || !enabled) return;
+        try {
+            tick();
+            errorStreak = 0;
+        } catch (Exception ex) {       // a bug in here must never crash the game
+            ex.printStackTrace();
+            release();
+            if (++errorStreak <= 3 && mc.thePlayer != null) say("Error: " + ex + " (see the game log)");
+            if (errorStreak >= 5) { enabled = false; if (mc.thePlayer != null) say("Stopped after repeated errors"); }
+        }
+    }
+
+    private void tick() {
         if (mc.thePlayer == null || mc.theWorld == null) {   // loading screen between worlds
             if (!dungeonMode) enabled = false;
             return;
@@ -196,6 +259,8 @@ public class AutoSlayerMod {
             if (!dungeonMode) { enabled = false; release(); return; }
             world = mc.theWorld;
         }
+        ensureProfile();
+        if (sessionStart == 0) sessionStart = System.currentTimeMillis();
         if (mc.thePlayer.getHealth() <= 0) {
             if (inFight) {
                 float peak = 0;
@@ -205,6 +270,11 @@ public class AutoSlayerMod {
             }
             if (!dungeonMode) enabled = false;
             release();
+            long now = System.currentTimeMillis();
+            if (autoRespawn && now >= respawnAtMs) { // click Respawn for you, retry every 2 seconds
+                respawnAtMs = now + 2000;
+                mc.thePlayer.respawnPlayer();
+            }
             return;
         }
         if (mc.currentScreen != null) { release(); return; }
@@ -215,6 +285,7 @@ public class AutoSlayerMod {
         if (ignoreTicks > 0) ignoreTicks--;
         if (aotvDelay > 0) aotvDelay--;
         tickCounter++;
+        if (tickCounter % 600 == 0) abilityCache.clear();
         float hpNow = mc.thePlayer.getHealth();
         float hpOld = hpHist[hpIdx];
         hpHist[hpIdx] = hpNow;
@@ -236,6 +307,47 @@ public class AutoSlayerMod {
         if (inFight) minFrac = Math.min(minFrac, mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth());
         if (dungeonMode && handleDungeon()) return;
 
+        EntityLivingBase boss = findBoss();
+        if ((boss != null) != bossMode) {
+            bossMode = boss != null;
+            say(bossMode ? "Boss fight mode" : "Back to farming");
+            if (bossMode) {
+                inFight = true;
+                lastBossFrac = 1.0;
+                Arrays.fill(hitSeen, false);
+                lastHitTick = 0;
+                nextDodgeTick = 0;
+                recentSig.clear();
+                bpx = 0;
+                bpz = 0;
+                lastTags = "";
+                fightStart = tickCounter;
+                minFrac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
+                lastHp = -1F;
+                bState = S_CIRCLE;
+                prevState = S_CIRCLE;
+                lastEvent = -1;
+                stateAge = 0;
+                radialAvg = 0;
+                airTicks = 0;
+                stillTicks = 0;
+                histN = 0;
+                goalCell = -1;
+                goalTicks = 0;
+                Arrays.fill(fightCellDmg, 0);
+                Arrays.fill(fightPhaseDmg, 0);
+                Arrays.fill(dmgHist, 0);
+                lastPredictTick = -1000;
+                lastTankTick = -1000;
+                wandDelay = 0;   // open the fight with everything off cooldown
+                iceDelay = 0;
+                swordDelay = 0;
+            } else if (inFight) {
+                learn(false);
+            }
+        }
+        if (bossMode && boss != null) brainTick(boss); // watch it every tick, even while dodging or healing
+
         if (escapeTicks > 0) {
             escapeTicks--;
             retreat();
@@ -256,39 +368,21 @@ public class AutoSlayerMod {
             return;
         }
 
-        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < (bossMode ? Math.min(0.9F, healBelow + 0.1F) : healBelow) && healDelay == 0) {
+        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < (bossMode ? Math.min(0.9F, healLine() + 0.1F) : healBelow) && healDelay == 0) {
             heal();
             return;
         }
-        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < LOW_HP_STOP) {
+        if (bossMode && kiteNoHeal && healDelay > 0 && mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < 0.55F) {
+            retreat(); // learned from a death: do not trade blows while the heal is recharging
+            return;
+        }
+        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < lowLine()) {
             retreat(); // too low: run away while healing and regen bring you back up
             return;
         }
 
-        EntityLivingBase boss = findBoss();
-        if ((boss != null) != bossMode) {
-            bossMode = boss != null;
-            say(bossMode ? "Boss fight mode" : "Back to farming");
-            if (bossMode) {
-                inFight = true;
-                lastBossFrac = 1.0;
-                Arrays.fill(hitSeen, false);
-                lastHitTick = 0;
-                nextDodgeTick = 0;
-                recentSig.clear();
-                bpx = 0;
-                bpz = 0;
-                lastTags = "";
-                fightStart = tickCounter;
-                minFrac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
-            } else if (inFight) {
-                learn(false);
-            }
-        }
-
         if (bossMode && boss != null) {
             checkBossThresholds(boss);
-            watchBoss(boss);
             if (nextDodgeTick > 0 && tickCounter >= nextDodgeTick) { // learned hit rhythm
                 int iv = bestInterval();
                 nextDodgeTick = iv > 0 ? tickCounter + iv * 20L : 0;
@@ -301,8 +395,19 @@ public class AutoSlayerMod {
         fight(target);
     }
 
-    /** Finds your boss through the name tag that carries your name. */
+    /** Your boss is remembered until it dies, so the whole world is only scanned when it is missing. */
     private EntityLivingBase findBoss() {
+        if (cachedBoss != null) {
+            if (!cachedBoss.isDead && cachedBoss.getHealth() > 0 && cachedBoss.worldObj == mc.theWorld) return cachedBoss;
+            cachedBoss = null;
+        }
+        if (tickCounter % 5 != 0) return null;
+        cachedBoss = scanForBoss();
+        return cachedBoss;
+    }
+
+    /** Finds your boss through the name tag that carries your name. */
+    private EntityLivingBase scanForBoss() {
         String me = mc.thePlayer.getName();
         String tag = "Spawned by: " + me;
         String owned = me + "'s "; // FakePixel shows "[Lv91] <you>'s Enderman" above your boss
@@ -317,15 +422,20 @@ public class AutoSlayerMod {
         return null;
     }
 
+    /** Nearest mob of the right kind. In dungeons, weaker mobs count as closer so they die first (fewer attackers). */
     private EntityLivingBase nearestMob(Entity from, double range) {
         EntityLivingBase best = null;
-        double bestDist = range;
+        double bestScore = range;
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!(dungeonMode ? EntityMob.class : MOBS[type]).isInstance(en) || en.isDead || ((EntityLivingBase) en).getHealth() <= 0) continue;
             if (Math.abs(en.posY - mc.thePlayer.posY) > 4) continue;
             if (!bossMode && en == ignored && ignoreTicks > 0) continue; // skip mobs we can't reach
             double d = from.getDistanceToEntity(en);
-            if (d < bestDist) { bestDist = d; best = (EntityLivingBase) en; }
+            if (d >= range) continue;
+            EntityLivingBase lv = (EntityLivingBase) en;
+            double score = d;
+            if (dungeonMode && !bossMode) score = d * (0.7 + 0.3 * Math.min(1F, lv.getHealth() / Math.max(1F, lv.getMaxHealth())));
+            if (score < bestScore) { bestScore = score; best = lv; }
         }
         return best;
     }
@@ -333,10 +443,10 @@ public class AutoSlayerMod {
     @SubscribeEvent
     public void onChat(ClientChatReceivedEvent e) {
         String msg = StringUtils.stripControlCodes(e.message.getUnformattedText());
-        if (dungeonMode && msg.contains(RUN_END_TEXT)) {
+        if (dungeonMode && msg.contains(runEndText)) {
             runFinished = true;
         }
-        if (bossMode) {
+        if (bossMode && (msg.startsWith("[BOSS]") || !PLAYER_CHAT.matcher(msg).find())) {
             String key = norm(msg);
             if (!key.isEmpty()) signal("CHAT:" + key);
         }
@@ -355,7 +465,7 @@ public class AutoSlayerMod {
         if (needJoin || !inDungeon()) {
             needJoin = false;
             say("Joining " + FLOORS[floorIdx]);
-            mc.thePlayer.sendChatMessage(String.format(JOIN_COMMAND, FLOORS[floorIdx]));
+            mc.thePlayer.sendChatMessage(String.format(joinCommand, FLOORS[floorIdx]));
             dungeonDelay = 400; // wait 20 seconds for the dungeon to load
             return true;
         }
@@ -363,6 +473,14 @@ public class AutoSlayerMod {
     }
 
     private boolean inDungeon() {
+        if (tickCounter >= dungeonCheckAt) {
+            inDungeonCache = scanDungeon();
+            dungeonCheckAt = tickCounter + 20;
+        }
+        return inDungeonCache;
+    }
+
+    private boolean scanDungeon() {
         Scoreboard sb = mc.theWorld.getScoreboard();
         ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
         if (obj == null) return false;
@@ -370,16 +488,16 @@ public class AutoSlayerMod {
         for (Score sc : scores) {
             ScorePlayerTeam team = sb.getPlayersTeam(sc.getPlayerName());
             String line = StringUtils.stripControlCodes(ScorePlayerTeam.formatPlayerName(team, sc.getPlayerName()));
-            if (line.contains(DUNGEON_TEXT)) return true;
+            if (line.contains(dungeonText)) return true;
         }
         return false;
     }
 
     @SubscribeEvent
     public void onRender(RenderGameOverlayEvent.Post e) {
-        if (e.type != RenderGameOverlayEvent.ElementType.TEXT || !enabled || mc.thePlayer == null) return;
+        if (e.type != RenderGameOverlayEvent.ElementType.TEXT || !enabled || !showHud || mc.thePlayer == null) return;
         float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
-        String state = frac < LOW_HP_STOP ? "Low HP, waiting"
+        String state = frac < lowLine() ? "Low HP, waiting"
                 : dungeonDelay > 0 ? "Joining / waiting"
                 : escapeTicks > 0 ? "Dodging" : counterTicks > 0 ? "Counter-attack"
                 : bossMode ? "Boss fight" : "Farming";
@@ -394,8 +512,10 @@ public class AutoSlayerMod {
                     + (learned.length() > 0 ? " | dodges at " + learned : "")
                     + " | boss hit " + Math.round(bigHitSize * 100) + "% | signs " + knownSigns() + (bestInterval() > 0 ? " | every " + bestInterval() + "s" : ""),
                     HUD_X, HUD_Y + 30, 0xFF5555);
+            String plan = memoryReady() && goalCell >= 0 ? "stand " + zoneName(goalCell) : "scouting safe spots";
+            mc.fontRendererObj.drawStringWithShadow("Plan: " + plan + " | boss is " + STATES[bState] + bossEta(), HUD_X, HUD_Y + 40, 0xFFAA00);
         }
-        mc.fontRendererObj.drawStringWithShadow("Bosses " + bossKills + " | Deaths " + deaths, HUD_X, HUD_Y + 20, 0xFFFFFF);
+        mc.fontRendererObj.drawStringWithShadow("Bosses " + bossKills + " | Deaths " + deaths + sessionText(), HUD_X, HUD_Y + 20, 0xFFFFFF);
     }
 
     /** Called when a boss fight ends (or you die): adjusts healing and attack speed for the next one. */
@@ -407,9 +527,18 @@ public class AutoSlayerMod {
             for (boolean x : hitSeen) any |= x;
             if (!any) onBigHit(0F);
         }
+        if (died) postMortem();
         if (!died && ticks < 100) return; // too short to learn from
 
         if (died) deaths++; else bossKills++;
+        totalFightTicks += ticks;
+        if (!died) {
+            sessionKills++;
+            sessionFightTicks += ticks;
+            winStreak++;
+            if (minFrac > 0.5F && winStreak >= 2 && caution > 0) { caution--; winStreak = 0; } // easy wins: relax again
+        }
+        appendHistory(died, ticks);
         String note = "";
         if (died || minFrac < 0.25F) {
             healBelow = Math.min(0.85F, healBelow + 0.1F);
@@ -435,43 +564,140 @@ public class AutoSlayerMod {
                 + "%, hit every " + ATTACK_DELAYS[delayIdx] + " ticks " + note);
     }
 
-    private File learnFile() {
-        return new File(mc.mcDataDir, "config/autoslayer.properties");
+    // ---- Memory: one profile per boss type / dungeon floor, saved in .minecraft/config/autoslayer/ ----
+
+    private String currentKey() {
+        return dungeonMode ? FLOORS[floorIdx] : NAMES[type];
+    }
+
+    private File profileFile(String key) {
+        return new File(mc.mcDataDir, "config/autoslayer/" + key + ".properties");
+    }
+
+    private File legacyFile() {
+        return new File(mc.mcDataDir, "config/autoslayer.properties"); // the old single shared memory file
+    }
+
+    /** Switches to the memory of the boss you are farming now (saving the old one first). */
+    private void ensureProfile() {
+        String key = currentKey();
+        if (key.equals(profileKey)) return;
+        if (!profileKey.isEmpty()) saveLearning();
+        profileKey = key;
+        resetLearning();
+        loadLearning();
+        say("Memory for " + key + ": " + bossKills + " kills, " + deaths + " deaths");
+    }
+
+    private void resetLearning() {
+        healBelow = HEAL_BELOW;
+        delayIdx = 1;
+        bigHitSize = 0;
+        Arrays.fill(fightTime, 0L);
+        Arrays.fill(hitCounts, 0);
+        Arrays.fill(intervalCounts, 0);
+        Arrays.fill(cellDmg, 0);
+        Arrays.fill(cellTime, 0);
+        Arrays.fill(stateDmg, 0);
+        Arrays.fill(stateTicks, 0);
+        Arrays.fill(trans, 0);
+        sig.clear();
+        recentSig.clear();
+        bossKills = 0;
+        deaths = 0;
+        totalFightTicks = 0;
+        caution = 0;
+        winStreak = 0;
+        tankExtra = 0F;
+        escapeExtra = 0;
+        kiteNoHeal = false;
+        Arrays.fill(phaseCare, 0);
+        Arrays.fill(cellPenalty, 0);
+        deathLog.clear();
+        nextDodgeTick = 0;
+        goalCell = -1;
+    }
+
+    private static String joinD(double[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < a.length; i++) sb.append(i > 0 ? "," : "").append(a[i]);
+        return sb.toString();
+    }
+
+    private static String joinI(int[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < a.length; i++) sb.append(i > 0 ? "," : "").append(a[i]);
+        return sb.toString();
+    }
+
+    private static void parseD(String s, double[] a) {
+        if (s.isEmpty()) return;
+        String[] p = s.split(",");
+        for (int i = 0; i < a.length && i < p.length; i++) a[i] = Double.parseDouble(p[i].trim());
+    }
+
+    private static void parseI(String s, int[] a) {
+        if (s.isEmpty()) return;
+        String[] p = s.split(",");
+        for (int i = 0; i < a.length && i < p.length; i++) a[i] = Integer.parseInt(p[i].trim());
     }
 
     private void saveLearning() {
+        if (profileKey.isEmpty()) return;
         try {
             Properties pr = new Properties();
             pr.setProperty("healBelow", String.valueOf(healBelow));
             pr.setProperty("delayIdx", String.valueOf(delayIdx));
             for (int i = 0; i < fightTime.length; i++) pr.setProperty("time" + i, String.valueOf(fightTime[i]));
-            StringBuilder hits = new StringBuilder();
-            for (int i = 0; i < hitCounts.length; i++) hits.append(i > 0 ? "," : "").append(hitCounts[i]);
-            pr.setProperty("hits", hits.toString());
-            StringBuilder iv = new StringBuilder();
-            for (int i = 0; i < intervalCounts.length; i++) iv.append(i > 0 ? "," : "").append(intervalCounts[i]);
-            pr.setProperty("iv", iv.toString());
+            pr.setProperty("hits", joinI(hitCounts));
+            pr.setProperty("iv", joinI(intervalCounts));
             pr.setProperty("bigHit", String.valueOf(bigHitSize));
+            pr.setProperty("cellDmg", joinD(cellDmg));
+            pr.setProperty("cellTime", joinD(cellTime));
+            pr.setProperty("stateDmg", joinD(stateDmg));
+            pr.setProperty("stateTicks", joinD(stateTicks));
+            pr.setProperty("trans", joinI(trans));
+            pr.setProperty("kills", String.valueOf(bossKills));
+            pr.setProperty("deaths", String.valueOf(deaths));
+            pr.setProperty("fightTicks", String.valueOf(totalFightTicks));
+            pr.setProperty("caution", String.valueOf(caution));
+            pr.setProperty("winStreak", String.valueOf(winStreak));
+            pr.setProperty("tankExtra", String.valueOf(tankExtra));
+            pr.setProperty("escapeExtra", String.valueOf(escapeExtra));
+            pr.setProperty("kiteNoHeal", String.valueOf(kiteNoHeal));
+            pr.setProperty("phaseCare", joinD(phaseCare));
+            pr.setProperty("cellPenalty", joinD(cellPenalty));
+            StringBuilder dl = new StringBuilder();
+            for (String d : deathLog) dl.append(dl.length() > 0 ? ";" : "").append(d);
+            pr.setProperty("deathLog", dl.toString());
             int n = 0;
             for (Map.Entry<String, int[]> en : sig.entrySet()) {
-                if (en.getValue()[1] > 0 && n < 100) {
+                if (en.getValue()[1] > 0 && n < 200) {
                     pr.setProperty("sig" + n, en.getKey().replace("|", "/") + "|" + en.getValue()[0] + "|" + en.getValue()[1]);
                     n++;
                 }
             }
             pr.setProperty("sigCount", String.valueOf(n));
-            File f = learnFile();
+            File f = profileFile(profileKey);
             f.getParentFile().mkdirs();
-            FileOutputStream out = new FileOutputStream(f);
-            pr.store(out, "AutoSlayer learning");
+            File tmp = new File(f.getPath() + ".tmp"); // write aside first so a crash cannot ruin the memory
+            FileOutputStream out = new FileOutputStream(tmp);
+            pr.store(out, "AutoSlayer memory: " + profileKey);
             out.close();
+            if (f.exists()) f.delete();
+            tmp.renameTo(f);
         } catch (Exception ignored) { }
     }
 
     private void loadLearning() {
         try {
-            File f = learnFile();
-            if (!f.exists()) return;
+            File f = profileFile(profileKey);
+            boolean legacy = false;
+            if (!f.exists()) {
+                f = legacyFile();       // first run after the update: take over what the old version learned
+                if (!f.exists()) return;
+                legacy = true;
+            }
             Properties pr = new Properties();
             FileInputStream in = new FileInputStream(f);
             pr.load(in);
@@ -479,16 +705,50 @@ public class AutoSlayerMod {
             healBelow = Float.parseFloat(pr.getProperty("healBelow", String.valueOf(healBelow)));
             delayIdx = Integer.parseInt(pr.getProperty("delayIdx", String.valueOf(delayIdx)));
             for (int i = 0; i < fightTime.length; i++) fightTime[i] = Long.parseLong(pr.getProperty("time" + i, "0"));
-            String[] hits = pr.getProperty("hits", "").split(",");
-            for (int i = 0; i < hitCounts.length && i < hits.length; i++) hitCounts[i] = Integer.parseInt(hits[i].trim());
+            parseI(pr.getProperty("hits", ""), hitCounts);
+            parseI(pr.getProperty("iv", ""), intervalCounts);
             bigHitSize = Float.parseFloat(pr.getProperty("bigHit", "0"));
-            String[] iv = pr.getProperty("iv", "").split(",");
-            for (int i = 0; i < intervalCounts.length && i < iv.length; i++) intervalCounts[i] = Integer.parseInt(iv[i].trim());
+            parseD(pr.getProperty("cellDmg", ""), cellDmg);
+            parseD(pr.getProperty("cellTime", ""), cellTime);
+            parseD(pr.getProperty("stateDmg", ""), stateDmg);
+            parseD(pr.getProperty("stateTicks", ""), stateTicks);
+            parseI(pr.getProperty("trans", ""), trans);
+            bossKills = Integer.parseInt(pr.getProperty("kills", "0"));
+            deaths = Integer.parseInt(pr.getProperty("deaths", "0"));
+            totalFightTicks = Long.parseLong(pr.getProperty("fightTicks", "0"));
+            caution = Integer.parseInt(pr.getProperty("caution", "0"));
+            winStreak = Integer.parseInt(pr.getProperty("winStreak", "0"));
+            tankExtra = Float.parseFloat(pr.getProperty("tankExtra", "0"));
+            escapeExtra = Integer.parseInt(pr.getProperty("escapeExtra", "0"));
+            kiteNoHeal = Boolean.parseBoolean(pr.getProperty("kiteNoHeal", "false"));
+            parseD(pr.getProperty("phaseCare", ""), phaseCare);
+            parseD(pr.getProperty("cellPenalty", ""), cellPenalty);
+            String dls = pr.getProperty("deathLog", "");
+            if (!dls.isEmpty()) deathLog.addAll(Arrays.asList(dls.split(";")));
             int n = Integer.parseInt(pr.getProperty("sigCount", "0"));
             for (int i = 0; i < n; i++) {
                 String[] parts = pr.getProperty("sig" + i, "").split("\\|");
                 if (parts.length >= 3) sig.put(parts[0], new int[] {Integer.parseInt(parts[1]), Integer.parseInt(parts[2])});
             }
+            if (legacy) {
+                f.renameTo(new File(f.getParentFile(), "autoslayer.properties.imported"));
+                saveLearning();
+            }
+        } catch (Exception ignored) { }
+    }
+
+    /** One line per finished boss fight, so nothing is forgotten (open history.csv in Excel). */
+    private void appendHistory(boolean died, long ticks) {
+        try {
+            File f = new File(mc.mcDataDir, "config/autoslayer/history.csv");
+            f.getParentFile().mkdirs();
+            boolean fresh = !f.exists();
+            FileWriter w = new FileWriter(f, true);
+            if (fresh) w.write("time,profile,result,seconds,lowest_hp_pct,heal_at_pct,hit_every_ticks,biggest_hit_pct,known_signs,hit_interval_s\n");
+            w.write(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date()) + "," + profileKey + ","
+                    + (died ? "died" : "won") + "," + ticks / 20 + "," + Math.round(minFrac * 100) + "," + Math.round(healBelow * 100) + ","
+                    + ATTACK_DELAYS[delayIdx] + "," + Math.round(bigHitSize * 100) + "," + knownSigns() + "," + bestInterval() + "\n");
+            w.close();
         } catch (Exception ignored) { }
     }
 
@@ -511,10 +771,19 @@ public class AutoSlayerMod {
                 clamp(eyes.yCoord, bb.minY, bb.maxY), clamp(eyes.zCoord, bb.minZ, bb.maxZ));
         double reach = eyes.distanceTo(near);
 
-        boolean wantMove = reach > (bossMode ? 2.4 : 1.8);
+        double hold = 1.8;
+        boolean backUp = false;
+        if (bossMode) {
+            updateGoal();
+            boolean ready = memoryReady() && goalCell >= 0;
+            hold = ready && goalCell / 8 == 0 ? 1.5 : 2.4;   // learned: stand very close, or just inside melee range
+            backUp = ready && goalCell / 8 == 1 && reach < 1.3;
+        }
+        boolean wantMove = reach > hold;
         if (!groundAhead(mc.thePlayer.rotationYaw, 1.2, 4)) wantMove = false; // don't walk off the edge
         boolean above = bb.minY - mc.thePlayer.posY > 0.5;
         press(mc.gameSettings.keyBindForward, wantMove);
+        press(mc.gameSettings.keyBindBack, backUp);
         press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally || (above && flat < 3.5));
 
         // Stuck detection: wanting to move but not moving
@@ -529,6 +798,8 @@ public class AutoSlayerMod {
             press(mc.gameSettings.keyBindRight, strafeRight);
             press(mc.gameSettings.keyBindLeft, !strafeRight);
             press(mc.gameSettings.keyBindJump, true);
+        } else if (bossMode && reach <= 5.0 && memoryReady() && goalCell >= 0) {
+            steerByMemory();   // walk around the boss to the spot where it has hurt you least
         } else if (bossMode && reach <= 5.0) {
             // Dodge: keep circling the boss, and switch direction right after you get hit
             if (mc.thePlayer.hurtTime > 0 && mc.thePlayer.hurtTime == mc.thePlayer.maxHurtTime) strafeTicks = 0;
@@ -556,12 +827,12 @@ public class AutoSlayerMod {
         }
 
         // Travel: teleport toward a far target. Aim for one tick first so the server has the right angle.
-        if (aotvDelay == 0 && reach > AOTV_DISTANCE && findSlot(AOTV) >= 0
+        if (aotvDelay == 0 && reach > aotvDistance && findSlot(aotvItem) >= 0
                 && groundAhead(mc.thePlayer.rotationYaw, 11.0, 10)) {
             if (aotvAimed) {
-                useItem(AOTV);
+                useItem(aotvItem);
                 aotvAimed = false;
-                aotvDelay = AOTV_COOLDOWN;
+                aotvDelay = aotvCooldown;
                 stuckTicks = 0;
             } else {
                 aotvAimed = true;
@@ -584,18 +855,18 @@ public class AutoSlayerMod {
 
         // Ice Spray Wand freezes the target
         if (iceDelay == 0 && reach <= 8.0) {
-            iceDelay = ICE_COOLDOWN;
-            useItem(ICE_WAND);
+            iceDelay = iceCooldown;
+            useItem(iceWand);
         }
 
         // Fire Veil Wand when the target is close, Mana Flux orb on its own timer
         if (wandDelay == 0 && mc.thePlayer.getDistanceToEntity(t) <= 5.0) {
-            wandDelay = WAND_COOLDOWN;
-            useItem(FIRE_WAND);
+            wandDelay = wandCooldown;
+            useItem(fireWand);
         }
         if (orbDelay == 0) {
-            orbDelay = ORB_COOLDOWN;
-            useItem(ORB);
+            orbDelay = orbCooldown;
+            useItem(orbItem);
         }
     }
 
@@ -610,7 +881,7 @@ public class AutoSlayerMod {
         }
         lastHitTick = tickCounter;
         int iv = bestInterval();
-        nextDodgeTick = iv > 0 ? tickCounter + iv * 20L - 40 : 0; // start running 2 seconds early
+        nextDodgeTick = iv > 0 ? tickCounter + iv * 20L - 40 - 10L * caution : 0; // start running 2 seconds early (more after deaths)
         for (Map.Entry<String, Long> en : recentSig.entrySet()) {
             if (tickCounter - en.getValue() <= SIG_WINDOW) {
                 int[] st = sig.get(en.getKey());
@@ -637,7 +908,7 @@ public class AutoSlayerMod {
         recentSig.put(key, tickCounter);
         int[] st = sig.get(key);
         if (st == null) {
-            if (sig.size() > 300) return;
+            if (sig.size() >= 400 && !evictSign()) return;
             st = new int[2];
             sig.put(key, st);
         }
@@ -656,10 +927,6 @@ public class AutoSlayerMod {
 
     /** Looks for signs from the boss each tick. */
     private void watchBoss(EntityLivingBase boss) {
-        double moved = Math.abs(boss.posX - bpx) + Math.abs(boss.posZ - bpz);
-        if (bpx != 0 && moved > 4) signal("TELEPORT");
-        bpx = boss.posX;
-        bpz = boss.posZ;
         boolean sw = boss.isSwingInProgress;
         if (sw && !bSwing) signal("SWING");
         bSwing = sw;
@@ -675,15 +942,36 @@ public class AutoSlayerMod {
         }
     }
 
-    private String tagText(EntityLivingBase boss) {
+    /** One pass over the name tags around the boss gives both its health text and its tag fingerprint. */
+    private void scanTags(EntityLivingBase boss) {
+        if (tagScanTick == tickCounter) return;
+        tagScanTick = tickCounter;
         TreeSet<String> set = new TreeSet<String>();
+        double frac = -1;
         for (Entity en : mc.theWorld.loadedEntityList) {
-            if (en == boss || !en.hasCustomName() || en.getDistanceToEntity(boss) > 4) continue;
-            String t = norm(StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText()));
+            if (!en.hasCustomName() || en.getDistanceToEntity(boss) > 4) continue;
+            String raw = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+            if (frac < 0) {
+                Matcher m = HP_PATTERN.matcher(raw);
+                if (m.find()) {
+                    try {
+                        double max = parseNum(m.group(2));
+                        if (max > 0) frac = Math.min(1.0, parseNum(m.group(1)) / max);
+                    } catch (NumberFormatException ignored) { }
+                }
+            }
+            if (en == boss) continue;
+            String t = norm(raw);
             if (!t.isEmpty()) set.add(t);
         }
+        tagFrac = frac;
         String out = set.toString();
-        return out.length() > 80 ? out.substring(0, 80) : out;
+        tagStr = out.length() > 80 ? out.substring(0, 80) : out;
+    }
+
+    private String tagText(EntityLivingBase boss) {
+        scanTags(boss);
+        return tagStr;
     }
 
     /** Text without numbers, so "HP 5M/6M" and "HP 4M/6M" look the same. */
@@ -698,7 +986,7 @@ public class AutoSlayerMod {
         if (f < 0) return;
         for (int th : BOSS_ESCAPE_PERCENT) tryEscape(th, f);
         for (int b = 1; b <= 19; b++) {
-            if (hitCounts[b] >= LEARN_MIN_HITS) tryEscape(b * 5 + LEARN_LEAD, f); // learned spots
+            if (hitCounts[b] >= LEARN_MIN_HITS) tryEscape(b * 5 + LEARN_LEAD + caution, f); // learned spots
         }
         lastBossFrac = f;
     }
@@ -706,11 +994,13 @@ public class AutoSlayerMod {
     /** An attack is expected soon: tank it if your health is high enough, otherwise heal and run. */
     private void predictedAttack(String why) {
         float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
-        if (bigHitSize > 0 && frac >= bigHitSize + TANK_MARGIN) {
+        lastPredictTick = tickCounter;
+        if (bigHitSize > 0 && frac >= bigHitSize + tankMargin()) {
+            lastTankTick = tickCounter;
             say(why + ": enough health to take it, attacking");
             return;
         }
-        escapeTicks = ESCAPE_TICKS;
+        escapeTicks = ESCAPE_TICKS + escapeExtra;
         if (healDelay == 0) heal();
         say(why + ", dodging");
     }
@@ -733,16 +1023,8 @@ public class AutoSlayerMod {
 
     /** Boss health from 0 to 1: read from the "cur/max" text on its name tags, else from the mob's own health. */
     private double bossFraction(EntityLivingBase boss) {
-        for (Entity en : mc.theWorld.loadedEntityList) {
-            if (!en.hasCustomName() || en.getDistanceToEntity(boss) > 4) continue;
-            Matcher m = HP_PATTERN.matcher(StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText()));
-            if (m.find()) {
-                try {
-                    double max = parseNum(m.group(2));
-                    if (max > 0) return Math.min(1.0, parseNum(m.group(1)) / max);
-                } catch (NumberFormatException ignored) { }
-            }
-        }
+        scanTags(boss);
+        if (tagFrac >= 0) return tagFrac;
         return boss.getMaxHealth() > 0 ? boss.getHealth() / boss.getMaxHealth() : -1;
     }
 
@@ -762,11 +1044,16 @@ public class AutoSlayerMod {
         if (threat == null) return;
         double rx = threat.posX - mc.thePlayer.posX;
         double rz = threat.posZ - mc.thePlayer.posZ;
-        float yaw = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
-        mc.thePlayer.rotationYaw = yaw;
-        if (groundAhead(yaw, 1.2, 4)) {
-            press(mc.gameSettings.keyBindForward, true);
-            press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
+        float away = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
+        float[] turns = {0F, 40F, -40F, 80F, -80F, 130F, -130F}; // straight away first, then around walls and edges
+        for (float turn : turns) {
+            float yaw = away + turn;
+            if (groundAhead(yaw, 1.2, 4)) {
+                mc.thePlayer.rotationYaw = yaw;
+                press(mc.gameSettings.keyBindForward, true);
+                press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
+                return;
+            }
         }
     }
 
@@ -784,7 +1071,7 @@ public class AutoSlayerMod {
 
     private void heal() {
         healDelay = 140; // about 7 seconds; match your wand's heal duration
-        if (!useItem(HEAL_ITEM)) { say("No healing item in hotbar"); healDelay = 200; }
+        if (!useItem(healItem)) { say("No healing item in hotbar"); healDelay = 200; }
     }
 
     /** Right-clicks the hotbar item whose name contains the given text. */
@@ -816,20 +1103,25 @@ public class AutoSlayerMod {
         if (s == null || !(s.getItem() instanceof ItemSword)) return false;
         String name = StringUtils.stripControlCodes(s.getDisplayName());
         // Swords that are really your wands or orb don't count as weapons
-        return !name.contains(HEAL_ITEM) && !name.contains(FIRE_WAND) && !name.contains(ORB) && !name.contains(AOTV) && !name.contains(ICE_WAND);
+        return !name.contains(healItem) && !name.contains(fireWand) && !name.contains(orbItem) && !name.contains(aotvItem) && !name.contains(iceWand);
     }
 
-    /** True if the item's description has the marker (like RIGHT CLICK) and no teleport. */
+    /** True if the item's description has the marker (like RIGHT CLICK) and no teleport. Cached, tooltips are slow. */
     private boolean hasAbility(ItemStack s, String marker) {
         if (s == null) return false;
+        String key = marker + "|" + s.getDisplayName() + "|" + s.getItemDamage();
+        Boolean cached = abilityCache.get(key);
+        if (cached != null) return cached;
+        boolean found = false, teleport = false;
         List<String> lines = s.getTooltip(mc.thePlayer, false);
-        boolean found = false;
         for (String l : lines) {
             String t = StringUtils.stripControlCodes(l).toUpperCase();
-            if (t.contains("TELEPORT")) return false;
+            if (t.contains("TELEPORT")) teleport = true;
             if (t.contains(marker)) found = true;
         }
-        return found;
+        boolean result = found && !teleport;
+        abilityCache.put(key, result);
+        return result;
     }
 
     private boolean hasSneakArmor() {
@@ -861,7 +1153,398 @@ public class AutoSlayerMod {
         press(mc.gameSettings.keyBindLeft, false);
         press(mc.gameSettings.keyBindRight, false);
         press(mc.gameSettings.keyBindSneak, false);
+        press(mc.gameSettings.keyBindBack, false);
         sneakTicks = 0;
+    }
+
+    // ---- Boss brain ----
+
+    private static double wrap360(double v) {
+        v %= 360.0;
+        return v < 0 ? v + 360.0 : v;
+    }
+
+    private static boolean isEvent(int st) {
+        return st >= S_RETREAT && st <= S_TELEPORT;   // moves worth remembering (not plain walking)
+    }
+
+    /** Runs every tick of a boss fight: where I stand around the boss, how it moves, what hurt me. */
+    private void brainTick(EntityLivingBase boss) {
+        EntityLivingBase me = mc.thePlayer;
+        double dx = me.posX - boss.posX, dz = me.posZ - boss.posZ;
+        double dist = Math.sqrt(dx * dx + dz * dz);
+
+        // 1. My spot: 8 directions measured from where the boss faces, 3 distance bands
+        double rel = wrap360(Math.toDegrees(Math.atan2(dz, dx)) - 90.0 - boss.rotationYawHead);
+        relAngle = rel;
+        int sector = ((int) ((rel + 22.5) / 45.0)) % 8;
+        int band = dist < 2.0 ? 0 : dist < 3.2 ? 1 : 2;
+        int cell = band * 8 + sector;
+
+        // 2. Damage taken since the last tick belongs to the spot (and boss move) I was in a tick ago
+        float hp = me.getHealth();
+        double dTick = 0;
+        if (lastHp > 0 && hp < lastHp) {
+            double d = (lastHp - hp) / me.getMaxHealth();
+            dTick = d;
+            cellDmg[lastCell] += d;
+            stateDmg[bState] += d;
+            fightCellDmg[lastCell] += d;
+            fightPhaseDmg[phaseNow()] += d;
+        }
+        dmgHist[dmgIdx] = dTick;
+        dmgIdx = (dmgIdx + 1) % dmgHist.length;
+        lastHp = hp;
+        lastCell = cell;
+        cellTime[cell] += 1;
+        stateTicks[bState] += 1;
+        if (tickCounter % 600 == 0) saveLearning();
+        if (cellTime[cell] > 40000) { // very long memory: let old data fade a little
+            for (int i = 0; i < CELLS; i++) { cellTime[i] *= 0.5; cellDmg[i] *= 0.5; }
+        }
+
+        // 3. How the boss moves (positions of the last 4 ticks)
+        histN++;
+        int cur = (histN - 1) % 4;
+        bxHist[cur] = boss.posX;
+        bzHist[cur] = boss.posZ;
+        double vbx = 0, vbz = 0, step = 0, disp3 = 0;
+        if (histN >= 2) {
+            int pi = (histN - 2) % 4;
+            vbx = boss.posX - bxHist[pi];
+            vbz = boss.posZ - bzHist[pi];
+            step = Math.sqrt(vbx * vbx + vbz * vbz);
+        }
+        if (histN >= 4) {
+            int oi = (histN - 4) % 4;
+            disp3 = Math.hypot(boss.posX - bxHist[oi], boss.posZ - bzHist[oi]);
+        }
+        double approach = dist > 0.01 ? (vbx * dx + vbz * dz) / dist : 0; // negative = boss walks toward me
+        approach = -approach;                                              // now positive = boss walks toward me
+        if (disp3 > DASH_MOVE) approach = 0;                               // a dash or teleport says nothing about chasing
+        radialAvg = radialAvg * 0.8 + approach * 0.2;
+        double vy = boss.posY - bpy;
+        bpy = boss.posY;
+        airTicks = (!boss.onGround && Math.abs(vy) > 0.12) ? airTicks + 1 : 0;
+        stillTicks = step < 0.02 ? stillTicks + 1 : 0;
+        bpx = boss.posX;
+        bpz = boss.posZ;
+
+        int st;
+        if (disp3 > TELEPORT_MOVE) st = S_TELEPORT;
+        else if (disp3 > DASH_MOVE) st = (bState == S_TELEPORT && stateAge < 8) ? S_TELEPORT : S_DASH;
+        else if (airTicks >= 3) st = S_AIR;
+        else if (stillTicks >= STILL_TICKS && dist < 12) st = S_STILL;
+        else if (radialAvg < -0.06) st = S_RETREAT;
+        else if (radialAvg > 0.06) st = S_CHASE;
+        else st = S_CIRCLE;
+
+        stateAge++;
+        if (st != bState) {
+            trans[bState * 7 + st]++;
+            prevState = bState;
+            bState = st;
+            stateAge = 0;
+            if (isEvent(st)) {
+                String nm = st == S_TELEPORT ? "TELEPORT" : "MOVE:" + STATES[st];
+                int phase = phaseNow();
+                signal(nm);
+                signal("P" + phase + ":" + nm);
+                if (lastEvent >= 0 && lastEvent != st) { // two moves in a row: "STILL then DASH" is a pattern
+                    signal("SEQ:" + STATES[lastEvent] + ">" + STATES[st]);
+                    signal("P" + phase + ":SEQ:" + STATES[lastEvent] + ">" + STATES[st]);
+                }
+                lastEvent = st;
+            }
+        }
+        watchBoss(boss);
+    }
+
+    private boolean memoryReady() {
+        for (double v : cellPenalty) if (v > 0) return true; // a death already taught us where not to stand
+        double t = 0;
+        for (double v : cellTime) t += v;
+        return t >= MIN_MEMORY_TICKS;
+    }
+
+    /** Damage per tick in a spot, blended with the overall average so unknown spots count as average. */
+    private double cellRate(int c) {
+        double d = 0, t = 0;
+        for (int i = 0; i < CELLS; i++) { d += cellDmg[i]; t += cellTime[i]; }
+        double avg = t > 0 ? Math.max(d / t, 0.0002) : 0.0005;
+        return (cellDmg[c] + avg * PRIOR_TIME) / (cellTime[c] + PRIOR_TIME);
+    }
+
+    private String zoneName(int c) {
+        return SECTORS[c % 8] + (c / 8 == 0 ? " very close" : c / 8 == 1 ? " melee range" : " far");
+    }
+
+    /** Picks the spot around the boss where you have taken the least damage (and tries unknown spots now and then). */
+    private void updateGoal() {
+        if (goalCell >= 0 && --goalTicks > 0) return;
+        goalTicks = GOAL_REFRESH;
+        int curSector = ((int) ((relAngle + 22.5) / 45.0)) % 8;
+        int best = -1;
+        double bestScore = Double.MAX_VALUE;
+        for (int c = 0; c < 16; c++) { // only the close and melee bands can hit the boss
+            int steps = Math.abs(c % 8 - curSector);
+            steps = Math.min(steps, 8 - steps);
+            double score = cellRate(c) * (cellTime[c] < 100 ? 0.9 : 1.0) * (1.0 + 0.1 * steps) * (1.0 + cellPenalty[c]);
+            if (score < bestScore) { bestScore = score; best = c; }
+        }
+        goalCell = best;
+    }
+
+    /** Walks around the boss, the short way, toward the chosen spot. */
+    private void steerByMemory() {
+        double goalAngle = (goalCell % 8) * 45.0;
+        double diff = ((goalAngle - relAngle + 540.0) % 360.0) - 180.0;
+        boolean left = diff > 0; // a bigger angle around the boss means walking to your left
+        boolean go = Math.abs(diff) > 25.0;
+        if (go && !groundAhead(mc.thePlayer.rotationYaw + (left ? -90 : 90), 1.2, 4)) go = false;
+        press(mc.gameSettings.keyBindLeft, go && left);
+        press(mc.gameSettings.keyBindRight, go && !left);
+    }
+
+    private String movementHabits() {
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (int from = 0; from < 7 && shown < 3; from++) {
+            int total = 0, top = -1;
+            for (int to = 0; to < 7; to++) {
+                total += trans[from * 7 + to];
+                if (to != from && (top < 0 || trans[from * 7 + to] > trans[from * 7 + top])) top = to;
+            }
+            if (top < 0 || total < 6 || !(isEvent(from) || isEvent(top))) continue;
+            int pct = trans[from * 7 + top] * 100 / total;
+            if (pct < 50) continue;
+            sb.append(shown == 0 ? "Boss habits: " : ", ").append("after ").append(STATES[from])
+                    .append(" it goes ").append(STATES[top]).append(" (").append(pct).append("%)");
+            shown++;
+        }
+        return sb.toString();
+    }
+
+    /** Press K: prints what the bot has learned about this boss. */
+    private void showStrategy() {
+        ensureProfile();
+        say("Strategy for " + profileKey + ": " + bossKills + " kills, " + deaths + " deaths, "
+                + Math.round(totalFightTicks / 20.0) + "s of boss fights remembered");
+        int best = -1, worst = -1;
+        double bs = Double.MAX_VALUE, ws = -1;
+        for (int c = 0; c < 16; c++) {
+            if (cellTime[c] < 60) continue;
+            double r = cellRate(c);
+            if (r < bs) { bs = r; best = c; }
+            if (r > ws) { ws = r; worst = c; }
+        }
+        if (best >= 0 && best != worst) say("Safest place to stand: " + zoneName(best) + ". Most dangerous: " + zoneName(worst));
+        else say("Still scouting where it is safe to stand");
+        int iv = bestInterval();
+        if (iv > 0) say("Big hits come about every " + iv + " seconds");
+        StringBuilder spots = new StringBuilder();
+        for (int b = 1; b <= 19; b++) if (hitCounts[b] >= LEARN_MIN_HITS) spots.append(b * 5).append("% ");
+        if (spots.length() > 0) say("Hits hard near boss HP: " + spots);
+        String habits = movementHabits();
+        if (habits.length() > 0) say(habits);
+        double totD = 0, totT = 0;
+        for (int i = 0; i < 7; i++) { totD += stateDmg[i]; totT += stateTicks[i]; }
+        int pain = -1;
+        double pr = 0;
+        for (int i = 0; i < 7; i++) {
+            if (stateTicks[i] < 40) continue;
+            double r = stateDmg[i] / stateTicks[i];
+            if (r > pr) { pr = r; pain = i; }
+        }
+        if (pain >= 0 && totT > 0 && pr > 1.5 * totD / totT) say("Most painful boss move: " + STATES[pain]);
+        for (String line : playbook()) say("Plan: " + line);
+        int from = Math.max(0, deathLog.size() - 3);
+        for (int i = from; i < deathLog.size(); i++) say("Past death: " + deathLog.get(i));
+        say(knownSigns() + " attack signs learned, biggest hit " + Math.round(bigHitSize * 100) + "% of your health");
+    }
+
+    // ---- Death post-mortem: figure out what killed us and rewrite the plan ----
+
+    private int phaseNow() {
+        return (int) Math.min(3.0, Math.max(0.0, (1.0 - lastBossFrac) * 4.0)); // which quarter of its health the boss has lost
+    }
+
+    private float healLine() {
+        return Math.min(0.9F, healBelow + 0.03F * caution + (float) phaseCare[phaseNow()]);
+    }
+
+    private float lowLine() {
+        return Math.min(0.45F, LOW_HP_STOP + 0.04F * caution);
+    }
+
+    private float tankMargin() {
+        return TANK_MARGIN + tankExtra + 0.05F * caution;
+    }
+
+    /** Looks at the fight you just lost, decides what went wrong, and changes the plan for this boss. */
+    private void postMortem() {
+        float max = Math.max(1F, mc.thePlayer.getMaxHealth());
+        double fin = lastHp > 0 ? lastHp / max : 0;   // the killing blow landed after the last tick we watched
+        if (fin > 0) {
+            fightCellDmg[lastCell] += fin;
+            fightPhaseDmg[phaseNow()] += fin;
+            dmgHist[dmgIdx] = fin;
+            dmgIdx = (dmgIdx + 1) % dmgHist.length;
+        }
+        double d2 = 0;
+        for (int i = 1; i <= 40; i++) d2 += dmgHist[((dmgIdx - i) % 60 + 60) % 60]; // damage in the last 2 seconds
+        boolean unpredicted = tickCounter - lastPredictTick > 80;
+        boolean tankedIt = tickCounter - lastTankTick < 120;
+        boolean escaping = escapeTicks > 0 || panicTicks > 0;
+        int ph = phaseNow();
+        int bossPct = (int) Math.round(Math.max(0.0, lastBossFrac) * 100);
+        List<String> notes = new ArrayList<String>();
+        String cause;
+
+        caution = Math.min(6, caution + 1);
+        winStreak = 0;
+        if (d2 >= 0.55) {                                   // lost over half your health in 2 seconds: a burst
+            bigHitSize = Math.max(bigHitSize, (float) Math.min(1.0, d2));
+            phaseCare[ph] = Math.min(0.3, phaseCare[ph] + 0.1);
+            notes.add("heal earlier when the boss is at " + (100 - ph * 25) + "-" + (75 - ph * 25) + "%");
+            if (tankedIt) {
+                cause = "tanked a hit that was too big";
+                tankExtra = Math.min(0.5F, tankExtra + 0.15F);
+                notes.add("only tank hits with much more health");
+            } else if (escaping) {
+                cause = "ran, but the attack still landed";
+                escapeExtra = Math.min(60, escapeExtra + 15);
+                notes.add("run " + (escapeExtra / 20.0) + "s longer from big attacks");
+            } else if (unpredicted) {
+                cause = "a burst nothing warned about";
+                notes.add("count the signs seen just before it as attack warnings");
+            } else {
+                cause = "a burst while healing";
+            }
+        } else if (healDelay > 40 && findSlot(healItem) >= 0) {
+            cause = "healing was on cooldown";
+            kiteNoHeal = true;
+            notes.add("back off while the heal recharges");
+        } else {
+            cause = "worn down over time";
+            notes.add("heal and retreat sooner");
+        }
+
+        // Signs seen in the last 3 seconds are now known to come before a deadly hit
+        for (Map.Entry<String, Long> en : recentSig.entrySet()) {
+            if (tickCounter - en.getValue() <= 60) {
+                int[] st = sig.get(en.getKey());
+                if (st != null) st[1]++;
+            }
+        }
+        // Spots that dealt a quarter or more of the damage: avoid them next time, and count that damage double
+        double tot = 0;
+        for (double v : fightCellDmg) tot += v;
+        for (int c = 0; c < CELLS && tot > 0; c++) {
+            if (fightCellDmg[c] / tot >= 0.25 && c / 8 < 2) {
+                cellPenalty[c] = Math.min(6.0, cellPenalty[c] + 1.5);
+                notes.add("stay out of " + zoneName(c));
+            }
+            cellDmg[c] += fightCellDmg[c];
+        }
+        deathLog.add("boss at " + bossPct + "%, " + cause);
+        while (deathLog.size() > 8) deathLog.remove(0);
+        say("Died (" + cause + ") with the boss at " + bossPct + "%. New plan, caution " + caution + ":");
+        for (int i = 0; i < notes.size() && i < 4; i++) say(" - " + notes.get(i));
+    }
+
+    /** The current plan in plain words (printed after a death and by the K key). */
+    private List<String> playbook() {
+        List<String> out = new ArrayList<String>();
+        out.add("heal at " + Math.round((healBelow + 0.03F * caution) * 100) + "% health, caution level " + caution);
+        for (int q = 0; q < 4; q++) {
+            if (phaseCare[q] > 0) out.add("extra careful while the boss is at " + (100 - q * 25) + "-" + (75 - q * 25) + "%");
+        }
+        if (bigHitSize > 0) out.add("tank a big hit only with " + Math.round((bigHitSize + tankMargin()) * 100) + "%+ health");
+        if (escapeExtra > 0) out.add("run " + (escapeExtra / 20.0) + "s longer from big attacks");
+        if (kiteNoHeal) out.add("back off while the heal recharges");
+        StringBuilder bad = new StringBuilder();
+        for (int c = 0; c < CELLS; c++) if (cellPenalty[c] > 0) bad.append(bad.length() > 0 ? ", " : "").append(zoneName(c));
+        if (bad.length() > 0) out.add("avoid " + bad);
+        return out;
+    }
+
+    private boolean evictSign() {
+        String worst = null;
+        int ws = Integer.MAX_VALUE;
+        for (Map.Entry<String, int[]> en : sig.entrySet()) {
+            int[] v = en.getValue();
+            if (v[1] == 0 && v[0] < ws) { ws = v[0]; worst = en.getKey(); } // forget the least useful sign first
+        }
+        if (worst == null) return false;
+        sig.remove(worst);
+        return true;
+    }
+
+    private String sessionText() {
+        if (sessionStart == 0) return "";
+        long ms = System.currentTimeMillis() - sessionStart;
+        String out = " | session " + ms / 60000 + "m, " + sessionKills + " kills";
+        double hours = ms / 3600000.0;
+        if (hours > 0.05 && sessionKills > 0) {
+            out += " (" + Math.round(sessionKills / hours) + "/h, avg " + sessionFightTicks / 20 / sessionKills + "s)";
+        }
+        return out;
+    }
+
+    /** Estimated time left on the boss, from how fast its health has been dropping. */
+    private String bossEta() {
+        long el = tickCounter - fightStart;
+        double dropped = 1.0 - lastBossFrac;
+        if (el < 100 || dropped < 0.03) return "";
+        return " | dead in ~" + Math.round(lastBossFrac / (dropped / el) / 20.0) + "s";
+    }
+
+    // ---- Settings: edit .minecraft/config/autoslayer/settings.properties (restart the game after) ----
+
+    private static String opt(Properties pr, String key, String def) {
+        String v = pr.getProperty(key);
+        if (v == null || v.trim().isEmpty()) { pr.setProperty(key, def); return def; }
+        return v.trim();
+    }
+
+    private static int optInt(Properties pr, String key, int def) {
+        try { return Integer.parseInt(opt(pr, key, String.valueOf(def))); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static double optDouble(Properties pr, String key, double def) {
+        try { return Double.parseDouble(opt(pr, key, String.valueOf(def))); } catch (NumberFormatException e) { return def; }
+    }
+
+    private void loadSettings() {
+        try {
+            File f = new File(mc.mcDataDir, "config/autoslayer/settings.properties");
+            Properties pr = new Properties();
+            if (f.exists()) {
+                FileInputStream in = new FileInputStream(f);
+                pr.load(in);
+                in.close();
+            }
+            healItem = opt(pr, "healItem", healItem);
+            fireWand = opt(pr, "fireWand", fireWand);
+            orbItem = opt(pr, "orbItem", orbItem);
+            aotvItem = opt(pr, "aotvItem", aotvItem);
+            iceWand = opt(pr, "iceWand", iceWand);
+            aotvDistance = optDouble(pr, "aotvDistance", aotvDistance);
+            aotvCooldown = optInt(pr, "aotvCooldownTicks", aotvCooldown);
+            iceCooldown = optInt(pr, "iceCooldownTicks", iceCooldown);
+            wandCooldown = optInt(pr, "wandCooldownTicks", wandCooldown);
+            orbCooldown = optInt(pr, "orbCooldownTicks", orbCooldown);
+            joinCommand = opt(pr, "joinCommand", joinCommand);
+            dungeonText = opt(pr, "dungeonText", dungeonText);
+            runEndText = opt(pr, "runEndText", runEndText);
+            autoRespawn = Boolean.parseBoolean(opt(pr, "autoRespawn", String.valueOf(autoRespawn)));
+            showHud = Boolean.parseBoolean(opt(pr, "showHud", String.valueOf(showHud)));
+            f.getParentFile().mkdirs();
+            FileOutputStream out = new FileOutputStream(f);
+            pr.store(out, "AutoSlayer settings: item names only need to be PART of the name. Restart the game after editing.");
+            out.close();
+        } catch (Exception ignored) { }
     }
 
     private void say(String msg) {
