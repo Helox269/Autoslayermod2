@@ -18,6 +18,8 @@ import net.minecraft.entity.monster.EntitySpider;
 import net.minecraft.entity.monster.EntityZombie;
 import net.minecraft.entity.passive.EntityWolf;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.command.CommandBase;
+import net.minecraft.command.ICommandSender;
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
 import net.minecraft.tileentity.TileEntity;
@@ -119,6 +121,7 @@ public class AutoSlayerMod {
     private String weaponItem = "";                 // optional custom weapon name part (for non-sword/non-axe weapons)
     private String ignoreLoot = "rotten flesh,bone,string,spider eye,cobblestone,arrow,ender pearl";
     private int maxConsecutiveDeaths = 3;           // auto-pause if you die this many times in a row (0 = off)
+    private boolean safetyPauseOnChat = true;       // pause on PMs, name mentions, and kick/limbo messages
     private int consecutiveDeaths;
     private long lastNoHealAlertTick = -10000;
     private int beaconClickDelay;
@@ -939,5 +942,74 @@ public class AutoSlayerMod {
             }
         }
         return null;
+    }
+
+    /** Loads the selected slayer type and dungeon floor from the small state file. */
+    private void loadState() {
+        File f = new File(mc.mcDataDir, "config/autoslayer/state.properties");
+        if (!f.isFile()) return;
+
+        Properties state = new Properties();
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(f);
+            state.load(in);
+
+            try {
+                int savedType = Integer.parseInt(state.getProperty("type", String.valueOf(type)).trim());
+                type = Math.max(0, Math.min(MOBS.length - 1, savedType));
+            } catch (NumberFormatException ignored) { }
+
+            try {
+                int savedFloor = Integer.parseInt(state.getProperty("floorIdx", String.valueOf(floorIdx)).trim());
+                floorIdx = Math.max(0, Math.min(FLOORS.length - 1, savedFloor));
+            } catch (NumberFormatException ignored) { }
+        } catch (Exception ignored) {
+            // A missing or damaged state file must never prevent the mod from loading.
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    /** Persists the selected slayer type and dungeon floor without touching learned boss memory. */
+    private void saveState() {
+        File f = new File(mc.mcDataDir, "config/autoslayer/state.properties");
+        File parent = f.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) return;
+
+        Properties state = new Properties();
+        state.setProperty("type", String.valueOf(type));
+        state.setProperty("floorIdx", String.valueOf(floorIdx));
+
+        File tmp = new File(f.getPath() + ".tmp");
+        FileOutputStream out = null;
+        try {
+            out = new FileOutputStream(tmp);
+            state.store(out, "AutoSlayer selected slayer type and dungeon floor");
+        } catch (Exception ignored) {
+            tmp.delete();
+            return;
+        } finally {
+            if (out != null) try { out.close(); } catch (Exception ignored) { }
+        }
+
+        if (f.exists() && !f.delete()) {
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(f)) tmp.delete();
+    }
+
+    /** Starts a fresh statistics session while preserving long-term learned boss profiles. */
+    private void startSession() {
+        sessionStart = System.currentTimeMillis();
+        sessionKills = 0;
+        sessionDeaths = 0;
+        sessionFightTicks = 0L;
+        mobKills = 0;
+        consecutiveDeaths = 0;
+        errorStreak = 0;
+        lastTarget = null;
+        deathHandled = false;
     }
 
