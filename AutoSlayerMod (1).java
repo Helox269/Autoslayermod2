@@ -203,6 +203,7 @@ public class AutoSlayerMod {
     private long sessionStart, sessionFightTicks, respawnAtMs, dungeonCheckAt, tagScanTick = -1;
     private boolean inDungeonCache;
     private EntityLivingBase cachedBoss;
+    private EntityLivingBase cachedMiniboss;
     private double tagFrac = -1;
     // Absolute boss-HP learning for attacks tied to a fixed health value (e.g. T4 Voidgloom near 76M).
     private double tagHp = -1, tagMaxHp = -1, lastObservedBossHp = -1, learnedBurstHp = -1;
@@ -289,7 +290,7 @@ public class AutoSlayerMod {
                 bigHitSize = Math.max(bigHitSize, peak / Math.max(1F, mc.thePlayer.getMaxHealth()));
                 learn(true);
             }
-            if (!dungeonMode) enabled = false;
+            if (!dungeonMode && !autoRespawn) enabled = false;
             release();
             questActive = false;    // dying fails the slayer quest; the retry loop will retake it after respawn
             questRequested = false;
@@ -337,12 +338,16 @@ public class AutoSlayerMod {
 
         EntityLivingBase boss = findBoss();
         boolean mini = false;
-        if (boss == null && tickCounter % 5 == 0) {
+        if (boss == null) {
             boss = findMiniboss();
             mini = boss != null;
         }
         if (minibossMode && tickCounter - lastMiniTick > 100) minibossMode = false; // its fight is over
-        if ((boss != null) != bossMode) {
+        boolean targetChanged = (boss != null) != bossMode || (boss != null && mini != minibossMode);
+        if (targetChanged) {
+            if (inFight && bossMode) {
+                learn(false);
+            }
             bossMode = boss != null;
             minibossMode = mini;   // a real boss is never a mini-boss; a mini-boss gets its own learned strategy
             say(bossMode ? (mini ? "Mini-boss detected (separate memory; not the slayer boss)" : "Real slayer boss detected") : "Back to farming");
@@ -380,8 +385,6 @@ public class AutoSlayerMod {
                 wandDelay = 0;   // open the fight with everything off cooldown
                 iceDelay = 0;
                 swordDelay = 0;
-            } else if (inFight) {
-                learn(false);
             }
         }
         if (mini) lastMiniTick = tickCounter;
@@ -499,13 +502,26 @@ public class AutoSlayerMod {
 
     /** Finds a mini-boss by the name tag parts configured in settings.properties. */
     private EntityLivingBase findMiniboss() {
-        if (dungeonMode || minibossNames.isEmpty()) return null;
+        if (dungeonMode || minibossNames.isEmpty()) {
+            cachedMiniboss = null;
+            return null;
+        }
+        if (cachedMiniboss != null) {
+            if (!cachedMiniboss.isDead && cachedMiniboss.getHealth() > 0 && cachedMiniboss.worldObj == mc.theWorld) {
+                return cachedMiniboss;
+            }
+            cachedMiniboss = null;
+        }
+        if (tickCounter % 5 != 0) return null;
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
             String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
             if (!isMinibossTagged(name)) continue;
             EntityLivingBase mb = resolveTaggedMob(en);
-            if (mb != null) return mb;
+            if (mb != null) {
+                cachedMiniboss = mb;
+                return mb;
+            }
         }
         return null;
     }
@@ -810,9 +826,9 @@ public class AutoSlayerMod {
             File f = profileFile(profileKey);
             f.getParentFile().mkdirs();
             File tmp = new File(f.getPath() + ".tmp"); // write aside first so a crash cannot ruin the memory
-            FileOutputStream out = new FileOutputStream(tmp);
-            pr.store(out, "AutoSlayer memory: " + profileKey);
-            out.close();
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                pr.store(out, "AutoSlayer memory: " + profileKey);
+            }
             if (f.exists()) f.delete();
             tmp.renameTo(f);
         } catch (Exception ignored) { }
@@ -828,9 +844,9 @@ public class AutoSlayerMod {
                 legacy = true;
             }
             Properties pr = new Properties();
-            FileInputStream in = new FileInputStream(f);
-            pr.load(in);
-            in.close();
+            try (FileInputStream in = new FileInputStream(f)) {
+                pr.load(in);
+            }
             healBelow = Float.parseFloat(pr.getProperty("healBelow", String.valueOf(healBelow)));
             delayIdx = Math.max(0, Math.min(ATTACK_DELAYS.length - 1, Integer.parseInt(pr.getProperty("delayIdx", String.valueOf(delayIdx)))));
             for (int i = 0; i < fightTime.length; i++) fightTime[i] = Long.parseLong(pr.getProperty("time" + i, "0"));
@@ -874,12 +890,12 @@ public class AutoSlayerMod {
             File f = new File(mc.mcDataDir, "config/autoslayer/history.csv");
             f.getParentFile().mkdirs();
             boolean fresh = !f.exists();
-            FileWriter w = new FileWriter(f, true);
-            if (fresh) w.write("time,profile,result,seconds,lowest_hp_pct,heal_at_pct,hit_every_ticks,biggest_hit_pct,known_signs,hit_interval_s\n");
-            w.write(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date()) + "," + profileKey + ","
-                    + (died ? "died" : "won") + "," + ticks / 20 + "," + Math.round(minFrac * 100) + "," + Math.round(healBelow * 100) + ","
-                    + ATTACK_DELAYS[delayIdx] + "," + Math.round(bigHitSize * 100) + "," + knownSigns() + "," + bestInterval() + "\n");
-            w.close();
+            try (FileWriter w = new FileWriter(f, true)) {
+                if (fresh) w.write("time,profile,result,seconds,lowest_hp_pct,heal_at_pct,hit_every_ticks,biggest_hit_pct,known_signs,hit_interval_s\n");
+                w.write(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date()) + "," + profileKey + ","
+                        + (died ? "died" : "won") + "," + ticks / 20 + "," + Math.round(minFrac * 100) + "," + Math.round(healBelow * 100) + ","
+                        + ATTACK_DELAYS[delayIdx] + "," + Math.round(bigHitSize * 100) + "," + knownSigns() + "," + bestInterval() + "\n");
+            }
         } catch (Exception ignored) { }
     }
 
@@ -1250,10 +1266,12 @@ public class AutoSlayerMod {
     }
 
     private boolean useSlot(int slot) {
+        ItemStack stack = mc.thePlayer.inventory.getStackInSlot(slot);
+        if (stack == null) return false;
         int previous = mc.thePlayer.inventory.currentItem;
         mc.thePlayer.inventory.currentItem = slot;
         // sendUseItem syncs the held slot to the server before using it
-        mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, mc.thePlayer.inventory.getCurrentItem());
+        mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, stack);
         mc.thePlayer.inventory.currentItem = previous;
         return true;
     }
@@ -1735,9 +1753,9 @@ public class AutoSlayerMod {
             File f = new File(mc.mcDataDir, "config/autoslayer/settings.properties");
             Properties pr = new Properties();
             if (f.exists()) {
-                FileInputStream in = new FileInputStream(f);
-                pr.load(in);
-                in.close();
+                try (FileInputStream in = new FileInputStream(f)) {
+                    pr.load(in);
+                }
             }
             healItem = opt(pr, "healItem", healItem);
             fireWand = opt(pr, "fireWand", fireWand);
@@ -1758,13 +1776,15 @@ public class AutoSlayerMod {
             autoRespawn = Boolean.parseBoolean(opt(pr, "autoRespawn", String.valueOf(autoRespawn)));
             showHud = Boolean.parseBoolean(opt(pr, "showHud", String.valueOf(showHud)));
             f.getParentFile().mkdirs();
-            FileOutputStream out = new FileOutputStream(f);
-            pr.store(out, "AutoSlayer settings. minibossNames=comma-separated distinctive overhead-name parts; mini-bosses are not the real slayer boss. Restart after editing.");
-            out.close();
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                pr.store(out, "AutoSlayer settings. minibossNames=comma-separated distinctive overhead-name parts; mini-bosses are not the real slayer boss. Restart after editing.");
+            }
         } catch (Exception ignored) { }
     }
 
     private void say(String msg) {
-        mc.thePlayer.addChatMessage(new ChatComponentText("[AutoSlayer] " + msg));
+        if (mc.thePlayer != null) {
+            mc.thePlayer.addChatMessage(new ChatComponentText("[AutoSlayer] " + msg));
+        }
     }
 }
