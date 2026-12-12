@@ -17,6 +17,7 @@ import net.minecraft.tileentity.TileEntity;
 import net.minecraft.tileentity.TileEntityBeacon;
 import net.minecraft.inventory.Container;
 import net.minecraft.inventory.Slot;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.ItemSword;
 import net.minecraft.scoreboard.Score;
@@ -222,6 +223,8 @@ public class AutoSlayerMod {
     private boolean autoRespawn = true, showHud = true, pickBeacons = true;
     private BlockPos activeBeacon;
     private int beaconTicks, beaconStuckTicks;
+    private long beaconScanTick = -1;
+    private boolean laser66Done, laser33Done;
     private final java.util.Set<BlockPos> ignoredBeacons = new java.util.HashSet<BlockPos>();
     private int errorStreak, sessionKills;
     private long sessionStart, sessionFightTicks, respawnAtMs, dungeonCheckAt, tagScanTick = -1;
@@ -373,11 +376,11 @@ public class AutoSlayerMod {
         float hpOld = hpHist[hpIdx];
         hpHist[hpIdx] = hpNow;
         hpIdx = (hpIdx + 1) % hpHist.length;
-        if (bossMode && panicTicks == 0 && hpOld > 0 && (hpOld - hpNow) / mc.thePlayer.getMaxHealth() >= BURST_DROP) {
+        if (bossMode && panicTicks == 0 && hpOld > 0 && (hpOld - hpNow) / Math.max(1F, mc.thePlayer.getMaxHealth()) >= BURST_DROP) {
             panicTicks = 40; // 2 seconds of escaping
             healDelay = 0;
             say("Big hit! Escaping");
-            onBigHit((hpOld - hpNow) / mc.thePlayer.getMaxHealth());
+            onBigHit((hpOld - hpNow) / Math.max(1F, mc.thePlayer.getMaxHealth()));
         }
         if (swordDelay > 0) swordDelay--;
         if (iceDelay > 0) iceDelay--;
@@ -387,7 +390,7 @@ public class AutoSlayerMod {
             press(mc.gameSettings.keyBindSneak, true);
             if (--sneakTicks == 0) press(mc.gameSettings.keyBindSneak, false);
         }
-        if (inFight) minFrac = Math.min(minFrac, mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth());
+        if (inFight) minFrac = Math.min(minFrac, mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()));
         if (dungeonMode && handleDungeon()) return;
 
         EntityLivingBase boss = findBoss();
@@ -427,7 +430,7 @@ public class AutoSlayerMod {
                 recentSig.clear();
                 lastTags = "";
                 fightStart = tickCounter;
-                minFrac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
+                minFrac = mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth());
                 lastHp = -1F;
                 bState = S_CIRCLE;
                 prevState = S_CIRCLE;
@@ -460,6 +463,8 @@ public class AutoSlayerMod {
                 activeBeacon = null;
                 beaconTicks = 0;
                 beaconStuckTicks = 0;
+                laser66Done = false;
+                laser33Done = false;
                 snapshotExistingBeacons();
             }
         }
@@ -469,7 +474,7 @@ public class AutoSlayerMod {
         if (bossMode && boss != null) brainTick(boss); // watch it every tick, even while dodging or healing
 
         // Always check healing FIRST so dodging/retreating never blocks healing on bosses
-        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < (bossMode ? Math.min(0.9F, healLine() + 0.1F) : healBelow) && healDelay == 0) {
+        if (mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < (bossMode ? Math.min(0.9F, healLine() + 0.1F) : healBelow) && healDelay == 0) {
             heal();
             itemUseDelay = 2;
             return;
@@ -507,11 +512,11 @@ public class AutoSlayerMod {
             retreat();
             return;
         }
-        if (bossMode && kiteNoHeal && healDelay > 0 && mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < 0.55F) {
+        if (bossMode && kiteNoHeal && healDelay > 0 && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < 0.55F) {
             retreat(); // learned from a death: do not trade blows while the heal is recharging
             return;
         }
-        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < lowLine()) {
+        if (mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < lowLine()) {
             retreat(); // too low: run away while healing and regen bring you back up
             return;
         }
@@ -799,7 +804,7 @@ public class AutoSlayerMod {
     @SubscribeEvent
     public void onRender(RenderGameOverlayEvent.Post e) {
         if (e.type != RenderGameOverlayEvent.ElementType.TEXT || !enabled || !showHud || mc.thePlayer == null) return;
-        float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
+        float frac = mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth());
         String state = frac < lowLine() ? "Low HP, waiting"
                 : dungeonDelay > 0 ? "Joining / waiting"
                 : activeBeacon != null ? "Picking beacon"
@@ -1090,18 +1095,53 @@ public class AutoSlayerMod {
     /** Remembers any beacons already in the area before the boss spawns so we only chase thrown boss beacons. */
     private void snapshotExistingBeacons() {
         ignoredBeacons.clear();
-        if (mc.theWorld == null) return;
+        beaconScanTick = -1;
+        if (mc.theWorld == null || mc.thePlayer == null) return;
         for (TileEntity te : mc.theWorld.loadedTileEntityList) {
             if (te instanceof TileEntityBeacon && te.getPos() != null) {
                 ignoredBeacons.add(te.getPos());
             }
         }
+        int px = (int) Math.floor(mc.thePlayer.posX);
+        int py = (int) Math.floor(mc.thePlayer.posY);
+        int pz = (int) Math.floor(mc.thePlayer.posZ);
+        for (int x = px - 24; x <= px + 24; x++) {
+            for (int y = py - 6; y <= py + 6; y++) {
+                for (int z = pz - 24; z <= pz + 24; z++) {
+                    BlockPos p = new BlockPos(x, y, z);
+                    if (mc.theWorld.getBlockState(p).getBlock() == Blocks.beacon) {
+                        ignoredBeacons.add(p);
+                    }
+                }
+            }
+        }
     }
 
-    /** Finds a newly placed beacon block (Yang Glyph) thrown by the boss near the fight. */
+    /** True if an ArmorStand is wearing or holding a beacon (Yang Glyph entity). */
+    private boolean isBeaconStand(Entity en) {
+        if (!(en instanceof EntityArmorStand) || en.isDead) return false;
+        EntityArmorStand as = (EntityArmorStand) en;
+        Item beaconItem = Item.getItemFromBlock(Blocks.beacon);
+        ItemStack head = as.getEquipmentInSlot(4);
+        if (head != null && head.getItem() == beaconItem) return true;
+        ItemStack hand = as.getHeldItem();
+        return hand != null && hand.getItem() == beaconItem;
+    }
+
+    /** True if the active beacon still exists as either a beacon block or a beacon ArmorStand. */
+    private boolean isBeaconStillPresent(BlockPos pos) {
+        if (mc.theWorld.getBlockState(pos).getBlock() == Blocks.beacon) return true;
+        double bx = pos.getX() + 0.5, by = pos.getY() + 0.5, bz = pos.getZ() + 0.5;
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (isBeaconStand(en) && en.getDistance(bx, by, bz) <= 2.5) return true;
+        }
+        return false;
+    }
+
+    /** Finds a newly placed beacon block or beacon ArmorStand (Yang Glyph) thrown by the boss near the fight. */
     private BlockPos findBossBeacon(EntityLivingBase boss) {
         if (activeBeacon != null) {
-            if (mc.theWorld.getBlockState(activeBeacon).getBlock() != Blocks.beacon) {
+            if (!isBeaconStillPresent(activeBeacon)) {
                 say("Beacon picked up!");
                 activeBeacon = null;
                 beaconTicks = 0;
@@ -1116,7 +1156,8 @@ public class AutoSlayerMod {
             }
         }
         BlockPos best = null;
-        double bestDist = 26.0;
+        double bestDist = 30.0;
+        // 1. Fast check: TileEntities
         for (TileEntity te : mc.theWorld.loadedTileEntityList) {
             if (!(te instanceof TileEntityBeacon)) continue;
             BlockPos pos = te.getPos();
@@ -1125,10 +1166,46 @@ public class AutoSlayerMod {
             double bx = pos.getX() + 0.5, by = pos.getY() + 0.5, bz = pos.getZ() + 0.5;
             double bossDist = boss.getDistance(bx, by, bz);
             double playerDist = mc.thePlayer.getDistance(bx, by, bz);
-            if (bossDist > 26.0 && playerDist > 26.0) continue;
+            if (bossDist > 30.0 && playerDist > 30.0) continue;
             if (playerDist < bestDist) {
                 bestDist = playerDist;
                 best = pos;
+            }
+        }
+        // 2. Fast check: Beacon ArmorStands (used by some servers for Yang Glyph; wait until it lands)
+        if (best == null) {
+            for (Entity en : mc.theWorld.loadedEntityList) {
+                if (!isBeaconStand(en)) continue;
+                if (Math.hypot(en.motionX, en.motionZ) > 0.08 || Math.abs(en.motionY) > 0.08) continue;
+                if (Math.abs(en.posY - boss.posY) > 6.0) continue;
+                BlockPos pos = new BlockPos(Math.floor(en.posX), Math.floor(en.posY), Math.floor(en.posZ));
+                if (ignoredBeacons.contains(pos)) continue;
+                double playerDist = mc.thePlayer.getDistanceToEntity(en);
+                if (playerDist < bestDist) {
+                    bestDist = playerDist;
+                    best = pos;
+                }
+            }
+        }
+        // 3. Reliable block scan every 4 ticks around the boss (catches packet-placed beacons with no TileEntity)
+        if (best == null && tickCounter - beaconScanTick >= 4) {
+            beaconScanTick = tickCounter;
+            int cx = (int) Math.floor(boss.posX);
+            int cy = (int) Math.floor(boss.posY);
+            int cz = (int) Math.floor(boss.posZ);
+            for (int x = cx - 24; x <= cx + 24; x++) {
+                for (int y = cy - 6; y <= cy + 6; y++) {
+                    for (int z = cz - 24; z <= cz + 24; z++) {
+                        BlockPos pos = new BlockPos(x, y, z);
+                        if (mc.theWorld.getBlockState(pos).getBlock() != Blocks.beacon) continue;
+                        if (ignoredBeacons.contains(pos)) continue;
+                        double playerDist = mc.thePlayer.getDistance(x + 0.5, y + 0.5, z + 0.5);
+                        if (playerDist < bestDist) {
+                            bestDist = playerDist;
+                            best = pos;
+                        }
+                    }
+                }
             }
         }
         if (best != null) {
@@ -1156,7 +1233,7 @@ public class AutoSlayerMod {
         mc.thePlayer.rotationYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90F;
         mc.thePlayer.rotationPitch = (float) -Math.toDegrees(Math.atan2(dy, flat));
 
-        boolean needMove = flat > 0.6 || Math.abs(pos.getY() - mc.thePlayer.posY) > 1.0;
+        boolean needMove = flat > 0.35 || Math.abs(pos.getY() - mc.thePlayer.posY) > 1.0;
         boolean wantMove = needMove && groundAhead(mc.thePlayer.rotationYaw, 1.2, 4);
         boolean above = pos.getY() - mc.thePlayer.posY > 0.5;
         press(mc.gameSettings.keyBindForward, wantMove);
@@ -1535,6 +1612,21 @@ public class AutoSlayerMod {
         }
         if (tagHp > 0) lastObservedBossHp = tagHp;
         if (f < 0) return;
+        // T3/T4 Voidgloom Seraph Laser Phase (Broken Heart Radiation) triggers at 66% and 33% HP:
+        // retreat and heal immediately so the spinning lasers don't 1-shot you in melee range.
+        if (type == 3 && !minibossMode && questTier >= 3) {
+            if (!laser66Done && lastBossFrac > 0.68 && f <= 0.68) {
+                laser66Done = true;
+                escapeTicks = 150; // ~7.5 seconds to outlast the laser spin
+                if (healDelay == 0) heal();
+                say("Voidgloom 66% Laser Phase! Dodging");
+            } else if (!laser33Done && lastBossFrac > 0.35 && f <= 0.35) {
+                laser33Done = true;
+                escapeTicks = 150;
+                if (healDelay == 0) heal();
+                say("Voidgloom 33% Laser Phase! Dodging");
+            }
+        }
         for (int th : BOSS_ESCAPE_PERCENT) tryEscape(th, f);
         for (int b = 1; b <= 19; b++) {
             if (hitCounts[b] >= LEARN_MIN_HITS) tryEscape(b * 5 + LEARN_LEAD + caution, f); // learned spots
@@ -1544,7 +1636,7 @@ public class AutoSlayerMod {
 
     /** An attack is expected soon: tank it if your health is high enough, otherwise heal and run. */
     private void predictedAttack(String why) {
-        float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
+        float frac = mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth());
         lastPredictTick = tickCounter;
         if (bigHitSize > 0 && frac >= bigHitSize + tankMargin()) {
             lastTankTick = tickCounter;
@@ -1665,6 +1757,10 @@ public class AutoSlayerMod {
             if (groundAhead(yaw, 1.2, 4)) {
                 mc.thePlayer.rotationYaw = yaw;
                 press(mc.gameSettings.keyBindForward, true);
+                press(mc.gameSettings.keyBindSprint, true);
+                if (!mc.thePlayer.isSprinting() && !mc.thePlayer.isCollidedHorizontally) {
+                    mc.thePlayer.setSprinting(true);
+                }
                 press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
                 return;
             }
@@ -1820,7 +1916,7 @@ public class AutoSlayerMod {
         float hp = me.getHealth();
         double dTick = 0;
         if (lastHp > 0 && hp < lastHp) {
-            double d = (lastHp - hp) / me.getMaxHealth();
+            double d = (lastHp - hp) / Math.max(1F, me.getMaxHealth());
             dTick = d;
             cellDmg[lastCell] += d;
             stateDmg[bState] += d;
