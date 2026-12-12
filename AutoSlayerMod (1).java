@@ -2001,4 +2001,103 @@ public class AutoSlayerMod {
         if (kiteNoHeal) out.add("back off while the heal recharges");
         StringBuilder bad = new StringBuilder();
         for (int c = 0; c < CELLS; c++) if (cellPenalty[c] > 0) bad.append(bad.length() > 0 ? ", " : "").append(zoneName(c));
-        if (bad.length() > 
+        if (bad.length() > 0) out.add("avoid " + bad);
+        return out;
+    }
+
+    private boolean evictSign() {
+        String worst = null;
+        int ws = Integer.MAX_VALUE;
+        for (Map.Entry<String, int[]> en : sig.entrySet()) {
+            int[] v = en.getValue();
+            if (v[1] == 0 && v[0] < ws) { ws = v[0]; worst = en.getKey(); } // forget the least useful sign first
+        }
+        if (worst == null) return false;
+        sig.remove(worst);
+        return true;
+    }
+
+    private String sessionText() {
+        if (sessionStart == 0) return "";
+        long ms = System.currentTimeMillis() - sessionStart;
+        String out = " | session " + ms / 60000 + "m, " + sessionKills + " kills, " + mobKills + " mobs";
+        double hours = ms / 3600000.0;
+        if (hours > 0.05 && sessionKills > 0) {
+            out += " (" + Math.round(sessionKills / hours) + "/h, avg " + sessionFightTicks / 20 / sessionKills + "s)";
+        }
+        return out;
+    }
+
+    /** Estimated time left on the boss, from how fast its health has been dropping. */
+    private String bossEta() {
+        long el = tickCounter - fightStart;
+        double dropped = 1.0 - lastBossFrac;
+        if (el < 100 || dropped < 0.03) return "";
+        return " | dead in ~" + Math.round(lastBossFrac / (dropped / el) / 20.0) + "s";
+    }
+
+    // ---- Settings: edit .minecraft/config/autoslayer/settings.properties (restart the game after) ----
+
+    private static String opt(Properties pr, String key, String def) {
+        String v = pr.getProperty(key);
+        if (v == null || v.trim().isEmpty()) { pr.setProperty(key, def); return def; }
+        return v.trim();
+    }
+
+    private static int optInt(Properties pr, String key, int def) {
+        try { return Integer.parseInt(opt(pr, key, String.valueOf(def))); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static double optDouble(Properties pr, String key, double def) {
+        try { return Double.parseDouble(opt(pr, key, String.valueOf(def))); } catch (NumberFormatException e) { return def; }
+    }
+
+    private void loadSettings() {
+        try {
+            File f = new File(mc.mcDataDir, "config/autoslayer/settings.properties");
+            Properties pr = new Properties();
+            if (f.exists()) {
+                FileInputStream in = null;
+                try {
+                    in = new FileInputStream(f);
+                    pr.load(in);
+                } finally {
+                    if (in != null) try { in.close(); } catch (Exception ignored2) { }
+                }
+            }
+            healItem = opt(pr, "healItem", healItem);
+            fireWand = opt(pr, "fireWand", fireWand);
+            orbItem = opt(pr, "orbItem", orbItem);
+            aotvItem = opt(pr, "aotvItem", aotvItem);
+            iceWand = opt(pr, "iceWand", iceWand);
+            aotvDistance = optDouble(pr, "aotvDistance", aotvDistance);
+            aotvCooldown = optInt(pr, "aotvCooldownTicks", aotvCooldown);
+            iceCooldown = optInt(pr, "iceCooldownTicks", iceCooldown);
+            wandCooldown = optInt(pr, "wandCooldownTicks", wandCooldown);
+            orbCooldown = optInt(pr, "orbCooldownTicks", orbCooldown);
+            joinCommand = opt(pr, "joinCommand", joinCommand);
+            dungeonText = opt(pr, "dungeonText", dungeonText);
+            runEndText = opt(pr, "runEndText", runEndText);
+            minibossNames = opt(pr, "minibossNames", minibossNames);
+            autoQuest = Boolean.parseBoolean(opt(pr, "autoQuest", String.valueOf(autoQuest)));
+            questCommand = opt(pr, "questCommand", questCommand);
+            autoRespawn = Boolean.parseBoolean(opt(pr, "autoRespawn", String.valueOf(autoRespawn)));
+            showHud = Boolean.parseBoolean(opt(pr, "showHud", String.valueOf(showHud)));
+            debugItems = Boolean.parseBoolean(opt(pr, "debugItems", String.valueOf(debugItems)));
+            f.getParentFile().mkdirs();
+            FileOutputStream out = null;
+            try {
+                out = new FileOutputStream(f);
+                pr.store(out, "AutoSlayer settings. minibossNames=comma-separated distinctive overhead-name parts; mini-bosses are not the real slayer boss. Restart after editing.");
+            } finally {
+                if (out != null) try { out.close(); } catch (Exception ignored2) { }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void say(String msg) {
+        if (mc.thePlayer != null) {
+            mc.thePlayer.addChatMessage(new ChatComponentText("[AutoSlayer] " + msg));
+        }
+    }
+}
