@@ -1,3 +1,4 @@
+
 name: Build Forge 1.8.9 Mod
 
 on:
@@ -9,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Java 8
@@ -19,60 +20,147 @@ jobs:
           java-version: '8'
 
       - name: Download Forge MDK
+        shell: bash
         run: |
-          V=1.8.9-11.15.1.2318-1.8.9
-          curl -fL -o mdk.zip "https://maven.minecraftforge.net/net/minecraftforge/forge/$V/forge-$V-mdk.zip"
-          unzip -q mdk.zip -d mdk
-          rm -rf mdk/src/main/java
+          set -euo pipefail
 
-      - name: Copy Java files
+          V="1.8.9-11.15.1.2318-1.8.9"
+
+          curl -fL -o mdk.zip \
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/${V}/forge-${V}-mdk.zip"
+
+          mkdir -p mdk
+          unzip -q mdk.zip -d mdk
+
+          rm -rf mdk/src/main/java
+          mkdir -p mdk/src/main/java
+
+      - name: Find and copy AutoSlayer source
+        shell: bash
         run: |
-          count=0
-          while IFS= read -r -d '' f; do
-            pkg=$(sed -n 's/^[[:space:]]*package[[:space:]]*\([A-Za-z0-9_.]*\);.*/\1/p' "$f" | head -n 1)
-            cls=$(sed -n 's/.*public[[:space:]]*class[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$f" | head -n 1)
-            if [ -z "$pkg" ] || [ -z "$cls" ]; then
-              echo "Skipping $f"
-              continue
+          set -euo pipefail
+
+          DEST="mdk/src/main/java/com/example/autoslayer"
+          mkdir -p "$DEST"
+
+          SOURCE=""
+
+          # Prefer the complete main Java file.
+          if [[ -f "AutoSlayerMod.java" ]]; then
+            SOURCE="AutoSlayerMod.java"
+
+          elif [[ -f "src/main/java/com/example/autoslayer/AutoSlayerMod.java" ]]; then
+            SOURCE="src/main/java/com/example/autoslayer/AutoSlayerMod.java"
+
+          elif [[ -f "AutoSlayerMod.java.txt" ]]; then
+            SOURCE="AutoSlayerMod.java.txt"
+          fi
+
+          # Copy the complete source if it exists.
+          if [[ -n "$SOURCE" ]]; then
+            cp "$SOURCE" "$DEST/AutoSlayerMod.java"
+            echo "Using complete source: $SOURCE"
+
+          # Otherwise join the older split-file format.
+          elif compgen -G "AutoSlayerMod.part*.txt" > /dev/null; then
+            cat AutoSlayerMod.part*.txt > "$DEST/AutoSlayerMod.java"
+            echo "Joined split AutoSlayerMod files"
+
+          else
+            echo "Searching repository for Java source files..."
+
+            mapfile -d '' FILES < <(
+              find . -type f -name '*.java' \
+                ! -path './.git/*' \
+                ! -path './mdk/*' \
+                ! -path './build/*' \
+                ! -name 'ExampleMod.java' \
+                -print0
+            )
+
+            if [[ ${#FILES[@]} -eq 0 ]]; then
+              echo "::error::No Java source found."
+              echo "Upload AutoSlayerMod.java to the repository root."
+              exit 1
             fi
-            dest="mdk/src/main/java/$(echo "$pkg" | tr . /)"
-            mkdir -p "$dest"
-            cp "$f" "$dest/$cls.java"
-            echo "Added $cls"
-            count=$((count+1))
-          done < <(find . -name '*.java' ! -path './mdk/*' ! -name 'ExampleMod.java' -print0)
-          if [ "$count" -eq 0 ] && ! ls AutoSlayerMod.part*.txt >/dev/null 2>&1; then
-            echo "No Java mod file found in the repository"
+
+            for f in "${FILES[@]}"; do
+              PKG=$(sed -n \
+                's/^[[:space:]]*package[[:space:]]*\([A-Za-z0-9_.]*\);.*/\1/p' \
+                "$f" | head -n 1)
+
+              CLS=$(sed -n \
+                's/.*public[[:space:]]*class[[:space:]]\+\([A-Za-z0-9_]*\).*/\1/p' \
+                "$f" | head -n 1)
+
+              if [[ -z "$PKG" || -z "$CLS" ]]; then
+                echo "Skipping unsupported source: $f"
+                continue
+              fi
+
+              TARGET="mdk/src/main/java/${PKG//.//}"
+              mkdir -p "$TARGET"
+              cp "$f" "$TARGET/$CLS.java"
+
+              echo "Copied $CLS from $f"
+            done
+          fi
+
+          # Verify the expected main class.
+          MAIN="$DEST/AutoSlayerMod.java"
+
+          if [[ ! -s "$MAIN" ]]; then
+            echo "::error::AutoSlayerMod.java was not created."
             exit 1
           fi
 
-      - name: Join AutoSlayerMod parts
-        run: |
-          if ls AutoSlayerMod.part*.txt >/dev/null 2>&1; then
-            d=mdk/src/main/java/com/example/autoslayer
-            mkdir -p "$d"
-            cat AutoSlayerMod.part*.txt > "$d/AutoSlayerMod.java"
-            echo "Joined $(ls AutoSlayerMod.part*.txt | wc -l) parts into AutoSlayerMod.java: $(wc -l < "$d/AutoSlayerMod.java") lines"
-            tail -n 1 "$d/AutoSlayerMod.java"
-          else
-            echo "No AutoSlayerMod.part*.txt files, using the plain .java file"
-          fi
+          grep -q 'package com.example.autoslayer;' "$MAIN" || {
+            echo "::error::Incorrect Java package."
+            exit 1
+          }
 
-      - name: Build mod
+          grep -q 'public class AutoSlayerMod' "$MAIN" || {
+            echo "::error::Main AutoSlayerMod class not found."
+            exit 1
+          }
+
+          echo "Main source verified."
+          echo "Source lines: $(wc -l < "$MAIN")"
+
+      - name: Build Forge mod
         working-directory: mdk
+        shell: bash
         run: |
-          sed -i 's#http://files.minecraftforge.net/maven#https://maven.minecraftforge.net/#' build.gradle
+          set -euo pipefail
+
+          sed -i \
+            's#http://files.minecraftforge.net/maven#https://maven.minecraftforge.net/#g' \
+            build.gradle
+
           chmod +x gradlew
+
           ./gradlew setupCIWorkspace --stacktrace
+
           set +e
           ./gradlew build --stacktrace 2>&1 | tee ../build.log
-          rc=${PIPESTATUS[0]}
-          grep -E '\.java:[0-9]+: error:' ../build.log | sed -E 's#.*/([A-Za-z0-9_]+\.java):([0-9]+): error: (.*)#::error title=Compile error::\1 line \2: \3#' | head -n 20
-          exit $rc
+          RESULT=${PIPESTATUS[0]}
+          set -e
 
-      - name: Upload jar
+          if [[ "$RESULT" -ne 0 ]]; then
+            echo "::error::Forge build failed."
+
+            grep -E 'error:|symbol:|location:' ../build.log \
+              | head -n 50 || true
+
+            exit "$RESULT"
+          fi
+
+          echo "Forge build successful!"
+
+      - name: Upload compiled mod
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: forge-mod
+          name: AutoSlayer-Forge-1.8.9
           path: mdk/build/libs/*.jar
           if-no-files-found: error
