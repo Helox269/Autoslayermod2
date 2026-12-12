@@ -1,7 +1,8 @@
-name: Build Forge 1.8.9 Mod
+name: Build AutoSlayerMod
 
 on:
   push:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -10,73 +11,33 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Java 8
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: 'temurin'
           java-version: '8'
-
-      - name: Download Forge MDK
-        run: |
-          V=1.8.9-11.15.1.2318-1.8.9
-          curl -fL -o mdk.zip "https://maven.minecraftforge.net/net/minecraftforge/forge/$V/forge-$V-mdk.zip"
-          unzip -q mdk.zip -d mdk
-          rm -rf mdk/src/main/java
-
-      - name: Copy Java files
-        run: |
-          count=0
-          while IFS= read -r -d '' f; do
-            pkg=$(sed -n 's/^[[:space:]]*package[[:space:]]*\([A-Za-z0-9_.]*\);.*/\1/p' "$f" | head -n 1)
-            cls=$(sed -n 's/.*public[[:space:]]*class[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$f" | head -n 1)
-            if [ -z "$pkg" ] || [ -z "$cls" ]; then
-              echo "Skipping $f"
-              continue
-            fi
-            dest="mdk/src/main/java/$(echo "$pkg" | tr . /)"
-            mkdir -p "$dest"
-            cp "$f" "$dest/$cls.java"
-            echo "Added $cls"
-            count=$((count+1))
-          done < <(find . -name '*.java' ! -path './mdk/*' ! -name 'ExampleMod.java' -print0)
-          if [ "$count" -eq 0 ] && [ -z "$(find . -name 'AutoSlayerMod.part*.txt' ! -path './mdk/*' -print -quit)" ]; then
-            echo "No Java mod file found in the repository"
-            exit 1
-          fi
 
       - name: Join AutoSlayerMod parts
         run: |
-          find . -name 'AutoSlayerMod.part*.txt' ! -path './mdk/*' | sort > parts.list
-          echo "Parts found:"; cat parts.list
-          if [ -s parts.list ]; then
-            d=mdk/src/main/java/com/example/autoslayer
-            mkdir -p "$d"
-            : > "$d/AutoSlayerMod.java"
-            while IFS= read -r p; do cat "$p" >> "$d/AutoSlayerMod.java"; done < parts.list
-            echo "Joined $(wc -l < parts.list) parts into AutoSlayerMod.java: $(wc -l < "$d/AutoSlayerMod.java") lines"
-            tail -n 1 "$d/AutoSlayerMod.java"
+          DEST="mdk/src/main/java/com/example/autoslayer/AutoSlayerMod.java"
+          if [ -f "mdk/src/main/java/com/example/autoslayer/AutoSlayerMod.part1.txt" ]; then
+            DIR="mdk/src/main/java/com/example/autoslayer"
           else
-            echo "No AutoSlayerMod.part*.txt files, using the plain .java file"
+            DIR="."
           fi
+          cat "$DIR/AutoSlayerMod.part1.txt" "$DIR/AutoSlayerMod.part2.txt" "$DIR/AutoSlayerMod.part3.txt" "$DIR/AutoSlayerMod.part4.txt" > "$DEST"
+          echo "Joined 4 parts from $DIR -> $DEST ($(wc -l < "$DEST") lines)"
 
       - name: Build mod
         working-directory: mdk
         run: |
-          sed -i 's#http://files.minecraftforge.net/maven#https://maven.minecraftforge.net/#' build.gradle
           chmod +x gradlew
-          ./gradlew setupCIWorkspace --stacktrace
-          set +e
-          ./gradlew build --stacktrace 2>&1 | tee ../build.log
-          rc=${PIPESTATUS[0]}
-          # show every compile error at the top of the run page (line numbers are of the joined file)
-          grep -E '\.java:[0-9]+: error:' ../build.log | sed -E 's#.*/([A-Za-z0-9_]+\.java):([0-9]+): error: (.*)#::error title=Compile error::\1 line \2: \3#' | head -n 20
-          exit $rc
+          ./gradlew build --stacktrace
 
       - name: Upload jar
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
-          name: forge-mod
+          name: AutoSlayerMod-jar
           path: mdk/build/libs/*.jar
-          if-no-files-found: error
