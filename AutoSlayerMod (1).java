@@ -36,9 +36,15 @@ import org.lwjgl.input.Keyboard;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.TreeSet;
 import java.util.List;
 import java.util.Properties;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Mod(modid = "autoslayer", version = "1.0", clientSideOnly = true)
 public class AutoSlayerMod {
@@ -75,6 +81,17 @@ public class AutoSlayerMod {
     private static final double SWORD_ABILITY_RANGE = 8.0;         // use it when the target is this close
     private static final int SNEAK_COOLDOWN = 100;                 // ticks between sneak abilities (100 = 5 seconds)
     private static final int SNEAK_TICKS = 6;                      // how long to hold sneak
+    // Dodge at boss health: fill in the boss HP percent where its big attack happens, like {75, 50, 25}.
+    // Put each number a few percent ABOVE where you see the attack, so you start running before it lands.
+    private static final int[] BOSS_ESCAPE_PERCENT = {};
+    private static final int LEARN_MIN_HITS = 2;                 // big hits seen at the same boss HP before it is trusted
+    private static final int LEARN_LEAD = 3;                      // start running this many % of boss HP before the learned spot
+    private static final float TANK_MARGIN = 0.15F;            // stay and fight if your health beats the biggest hit by this much
+    private static final int COUNTER_TICKS = 60;                  // all-out attack time after a dodge (60 = 3 seconds)
+    private static final int SIG_WINDOW = 40;                    // ticks before a big hit that count as "just before it" (40 = 2 seconds)
+    private static final int SIG_MIN_HITS = 2;                    // times a sign must be followed by a big hit to be trusted
+    private static final int ESCAPE_TICKS = 60;                   // how long to run away (60 = 3 seconds)
+    private static final Pattern HP_PATTERN = Pattern.compile("([0-9][0-9.,]*[KkMmBb]?)/([0-9][0-9.,]*[KkMmBb]?)");
     private static final float BURST_DROP = 0.35F;               // losing this much health in 1 second = big hit, escape
     private static final float LOW_HP_STOP = 0.2F;               // stop fighting below 20% health until it recovers
     private static final int HUD_X = 4, HUD_Y = 4;                // where the status text is drawn
@@ -106,7 +123,21 @@ public class AutoSlayerMod {
     private long tickCounter, fightStart;
     private float minFrac = 1F;
     private int bossKills, deaths;
-    private int swordDelay, sneakDelay, sneakTicks, iceDelay, panicTicks, hpIdx;
+    private int swordDelay, sneakDelay, sneakTicks, iceDelay, panicTicks, hpIdx, strafeTicks;
+    private boolean dodgeRight;
+    private double lastBossFrac = 1.0;
+    private int escapeTicks, counterTicks;
+    private float bigHitSize; // biggest hit the boss has done, as a share of your health
+    // Pattern learning: signs seen just before big hits (teleport, swing, scream, name tag or chat changes)
+    private final Map<String, int[]> sig = new HashMap<String, int[]>();      // sign -> {times seen, times followed by a big hit}
+    private final Map<String, Long> recentSig = new HashMap<String, Long>();  // sign -> last tick seen this fight
+    private final int[] intervalCounts = new int[61];                         // seconds between big hits
+    private long lastHitTick, nextDodgeTick;
+    private double bpx, bpz;
+    private boolean bSwing, bScream;
+    private String lastTags = "";
+    private final int[] hitCounts = new int[21]; // big hits taken, per 5% step of boss HP
+    private final boolean[] hitSeen = new boolean[21];
     private final float[] hpHist = new float[20]; // health over the last second
     private int floorIdx, dungeonDelay;
 
@@ -166,7 +197,12 @@ public class AutoSlayerMod {
             world = mc.theWorld;
         }
         if (mc.thePlayer.getHealth() <= 0) {
-            if (inFight) learn(true);
+            if (inFight) {
+                float peak = 0;
+                for (float h : hpHist) peak = Math.max(peak, h);
+                bigHitSize = Math.max(bigHitSize, peak / Math.max(1F, mc.thePlayer.getMaxHealth()));
+                learn(true);
+            }
             if (!dungeonMode) enabled = false;
             release();
             return;
@@ -187,9 +223,11 @@ public class AutoSlayerMod {
             panicTicks = 40; // 2 seconds of escaping
             healDelay = 0;
             say("Big hit! Escaping");
+            onBigHit((hpOld - hpNow) / mc.thePlayer.getMaxHealth());
         }
         if (swordDelay > 0) swordDelay--;
         if (iceDelay > 0) iceDelay--;
+        if (counterTicks > 0) counterTicks--;
         if (sneakDelay > 0) sneakDelay--;
         if (sneakTicks > 0) {
             press(mc.gameSettings.keyBindSneak, true);
@@ -197,6 +235,19 @@ public class AutoSlayerMod {
         }
         if (inFight) minFrac = Math.min(minFrac, mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth());
         if (dungeonMode && handleDungeon()) return;
+
+        if (escapeTicks > 0) {
+            escapeTicks--;
+            retreat();
+            if (escapeTicks == 0) { // the attack has passed: counter-attack with everything
+                counterTicks = COUNTER_TICKS;
+                wandDelay = 0;
+                iceDelay = 0;
+                swordDelay = 0;
+                say("Counter-attack!");
+            }
+            return;
+        }
 
         if (panicTicks > 0) {
             panicTicks--;
@@ -220,10 +271,28 @@ public class AutoSlayerMod {
             say(bossMode ? "Boss fight mode" : "Back to farming");
             if (bossMode) {
                 inFight = true;
+                lastBossFrac = 1.0;
+                Arrays.fill(hitSeen, false);
+                lastHitTick = 0;
+                nextDodgeTick = 0;
+                recentSig.clear();
+                bpx = 0;
+                bpz = 0;
+                lastTags = "";
                 fightStart = tickCounter;
                 minFrac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
             } else if (inFight) {
                 learn(false);
+            }
+        }
+
+        if (bossMode && boss != null) {
+            checkBossThresholds(boss);
+            watchBoss(boss);
+            if (nextDodgeTick > 0 && tickCounter >= nextDodgeTick) { // learned hit rhythm
+                int iv = bestInterval();
+                nextDodgeTick = iv > 0 ? tickCounter + iv * 20L : 0;
+                predictedAttack("Timed attack coming");
             }
         }
 
@@ -263,8 +332,13 @@ public class AutoSlayerMod {
 
     @SubscribeEvent
     public void onChat(ClientChatReceivedEvent e) {
-        if (dungeonMode && StringUtils.stripControlCodes(e.message.getUnformattedText()).contains(RUN_END_TEXT)) {
+        String msg = StringUtils.stripControlCodes(e.message.getUnformattedText());
+        if (dungeonMode && msg.contains(RUN_END_TEXT)) {
             runFinished = true;
+        }
+        if (bossMode) {
+            String key = norm(msg);
+            if (!key.isEmpty()) signal("CHAT:" + key);
         }
     }
 
@@ -307,11 +381,20 @@ public class AutoSlayerMod {
         float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
         String state = frac < LOW_HP_STOP ? "Low HP, waiting"
                 : dungeonDelay > 0 ? "Joining / waiting"
+                : escapeTicks > 0 ? "Dodging" : counterTicks > 0 ? "Counter-attack"
                 : bossMode ? "Boss fight" : "Farming";
         String what = dungeonMode ? "Dungeon " + FLOORS[floorIdx] : NAMES[type];
         mc.fontRendererObj.drawStringWithShadow("AutoSlayer ON: " + what + " | " + state, HUD_X, HUD_Y, 0x55FF55);
         mc.fontRendererObj.drawStringWithShadow("Heal at " + Math.round(healBelow * 100) + "% | hit every "
                 + ATTACK_DELAYS[delayIdx] + " ticks", HUD_X, HUD_Y + 10, 0xFFFFFF);
+        if (bossMode) {
+            StringBuilder learned = new StringBuilder();
+            for (int b = 1; b <= 19; b++) if (hitCounts[b] >= LEARN_MIN_HITS) learned.append(b * 5).append("% ");
+            mc.fontRendererObj.drawStringWithShadow("Boss HP " + Math.round(lastBossFrac * 100) + "%"
+                    + (learned.length() > 0 ? " | dodges at " + learned : "")
+                    + " | boss hit " + Math.round(bigHitSize * 100) + "% | signs " + knownSigns() + (bestInterval() > 0 ? " | every " + bestInterval() + "s" : ""),
+                    HUD_X, HUD_Y + 30, 0xFF5555);
+        }
         mc.fontRendererObj.drawStringWithShadow("Bosses " + bossKills + " | Deaths " + deaths, HUD_X, HUD_Y + 20, 0xFFFFFF);
     }
 
@@ -319,6 +402,11 @@ public class AutoSlayerMod {
     private void learn(boolean died) {
         long ticks = tickCounter - fightStart;
         inFight = false;
+        if (died) { // a death with no big hit noted this fight still tells us where it hurts
+            boolean any = false;
+            for (boolean x : hitSeen) any |= x;
+            if (!any) onBigHit(0F);
+        }
         if (!died && ticks < 100) return; // too short to learn from
 
         if (died) deaths++; else bossKills++;
@@ -357,6 +445,21 @@ public class AutoSlayerMod {
             pr.setProperty("healBelow", String.valueOf(healBelow));
             pr.setProperty("delayIdx", String.valueOf(delayIdx));
             for (int i = 0; i < fightTime.length; i++) pr.setProperty("time" + i, String.valueOf(fightTime[i]));
+            StringBuilder hits = new StringBuilder();
+            for (int i = 0; i < hitCounts.length; i++) hits.append(i > 0 ? "," : "").append(hitCounts[i]);
+            pr.setProperty("hits", hits.toString());
+            StringBuilder iv = new StringBuilder();
+            for (int i = 0; i < intervalCounts.length; i++) iv.append(i > 0 ? "," : "").append(intervalCounts[i]);
+            pr.setProperty("iv", iv.toString());
+            pr.setProperty("bigHit", String.valueOf(bigHitSize));
+            int n = 0;
+            for (Map.Entry<String, int[]> en : sig.entrySet()) {
+                if (en.getValue()[1] > 0 && n < 100) {
+                    pr.setProperty("sig" + n, en.getKey().replace("|", "/") + "|" + en.getValue()[0] + "|" + en.getValue()[1]);
+                    n++;
+                }
+            }
+            pr.setProperty("sigCount", String.valueOf(n));
             File f = learnFile();
             f.getParentFile().mkdirs();
             FileOutputStream out = new FileOutputStream(f);
@@ -376,6 +479,16 @@ public class AutoSlayerMod {
             healBelow = Float.parseFloat(pr.getProperty("healBelow", String.valueOf(healBelow)));
             delayIdx = Integer.parseInt(pr.getProperty("delayIdx", String.valueOf(delayIdx)));
             for (int i = 0; i < fightTime.length; i++) fightTime[i] = Long.parseLong(pr.getProperty("time" + i, "0"));
+            String[] hits = pr.getProperty("hits", "").split(",");
+            for (int i = 0; i < hitCounts.length && i < hits.length; i++) hitCounts[i] = Integer.parseInt(hits[i].trim());
+            bigHitSize = Float.parseFloat(pr.getProperty("bigHit", "0"));
+            String[] iv = pr.getProperty("iv", "").split(",");
+            for (int i = 0; i < intervalCounts.length && i < iv.length; i++) intervalCounts[i] = Integer.parseInt(iv[i].trim());
+            int n = Integer.parseInt(pr.getProperty("sigCount", "0"));
+            for (int i = 0; i < n; i++) {
+                String[] parts = pr.getProperty("sig" + i, "").split("\\|");
+                if (parts.length >= 3) sig.put(parts[0], new int[] {Integer.parseInt(parts[1]), Integer.parseInt(parts[2])});
+            }
         } catch (Exception ignored) { }
     }
 
@@ -416,6 +529,16 @@ public class AutoSlayerMod {
             press(mc.gameSettings.keyBindRight, strafeRight);
             press(mc.gameSettings.keyBindLeft, !strafeRight);
             press(mc.gameSettings.keyBindJump, true);
+        } else if (bossMode && reach <= 5.0) {
+            // Dodge: keep circling the boss, and switch direction right after you get hit
+            if (mc.thePlayer.hurtTime > 0 && mc.thePlayer.hurtTime == mc.thePlayer.maxHurtTime) strafeTicks = 0;
+            if (--strafeTicks <= 0) {
+                strafeTicks = 8 + (int) (Math.random() * 12);
+                dodgeRight = !dodgeRight;
+            }
+            if (!groundAhead(mc.thePlayer.rotationYaw + (dodgeRight ? 90 : -90), 1.2, 4)) dodgeRight = !dodgeRight;
+            press(mc.gameSettings.keyBindRight, dodgeRight);
+            press(mc.gameSettings.keyBindLeft, !dodgeRight);
         } else {
             press(mc.gameSettings.keyBindRight, false);
             press(mc.gameSettings.keyBindLeft, false);
@@ -429,7 +552,7 @@ public class AutoSlayerMod {
         if (attackDelay == 0 && reach <= 3.0) {
             mc.thePlayer.swingItem();
             mc.playerController.attackEntity(mc.thePlayer, t);
-            attackDelay = bossMode ? ATTACK_DELAYS[delayIdx] : 3; // ticks between hits
+            attackDelay = counterTicks > 0 ? 1 : (bossMode ? ATTACK_DELAYS[delayIdx] : 3); // ticks between hits
         }
 
         // Travel: teleport toward a far target. Aim for one tick first so the server has the right angle.
@@ -474,6 +597,162 @@ public class AutoSlayerMod {
             orbDelay = ORB_COOLDOWN;
             useItem(ORB);
         }
+    }
+
+    /** Called on every big hit: remembers the boss HP, the timing and the signs just before it. */
+    private void onBigHit(float drop) {
+        bigHitSize = Math.max(bigHitSize, drop);
+        recordBigHit();
+        long dt = (tickCounter - lastHitTick) / 20;
+        if (lastHitTick > 0 && dt >= 3 && dt <= 60) {
+            intervalCounts[(int) dt]++;
+            if (intervalCounts[(int) dt] == LEARN_MIN_HITS) say("Learned: boss hits about every " + dt + "s");
+        }
+        lastHitTick = tickCounter;
+        int iv = bestInterval();
+        nextDodgeTick = iv > 0 ? tickCounter + iv * 20L - 40 : 0; // start running 2 seconds early
+        for (Map.Entry<String, Long> en : recentSig.entrySet()) {
+            if (tickCounter - en.getValue() <= SIG_WINDOW) {
+                int[] st = sig.get(en.getKey());
+                if (st != null) st[1]++;
+            }
+        }
+        saveLearning();
+    }
+
+    /** The usual number of seconds between big hits (neighbouring seconds count together), or 0. */
+    private int bestInterval() {
+        int best = 0, bestSum = 0;
+        for (int b = 3; b <= 60; b++) {
+            int sum = intervalCounts[b] + (b > 3 ? intervalCounts[b - 1] : 0) + (b < 60 ? intervalCounts[b + 1] : 0);
+            if (sum > bestSum) { bestSum = sum; best = b; }
+        }
+        return bestSum >= LEARN_MIN_HITS ? best : 0;
+    }
+
+    /** A sign was seen. If this sign has often come right before big hits, run now. */
+    private void signal(String key) {
+        Long last = recentSig.get(key);
+        boolean fresh = last == null || tickCounter - last > 20;
+        recentSig.put(key, tickCounter);
+        int[] st = sig.get(key);
+        if (st == null) {
+            if (sig.size() > 300) return;
+            st = new int[2];
+            sig.put(key, st);
+        }
+        if (!fresh) return;
+        st[0]++;
+        if (st[1] >= SIG_MIN_HITS && st[1] * 10 >= st[0] * 6 && escapeTicks == 0) {
+            predictedAttack("Known attack sign");
+        }
+    }
+
+    private int knownSigns() {
+        int n = 0;
+        for (int[] st : sig.values()) if (st[1] >= SIG_MIN_HITS && st[1] * 10 >= st[0] * 6) n++;
+        return n;
+    }
+
+    /** Looks for signs from the boss each tick. */
+    private void watchBoss(EntityLivingBase boss) {
+        double moved = Math.abs(boss.posX - bpx) + Math.abs(boss.posZ - bpz);
+        if (bpx != 0 && moved > 4) signal("TELEPORT");
+        bpx = boss.posX;
+        bpz = boss.posZ;
+        boolean sw = boss.isSwingInProgress;
+        if (sw && !bSwing) signal("SWING");
+        bSwing = sw;
+        if (boss instanceof EntityEnderman) {
+            boolean sc = ((EntityEnderman) boss).isScreaming();
+            if (sc && !bScream) signal("SCREAM");
+            bScream = sc;
+        }
+        String tags = tagText(boss);
+        if (!tags.equals(lastTags)) {
+            lastTags = tags;
+            signal("TAG:" + tags);
+        }
+    }
+
+    private String tagText(EntityLivingBase boss) {
+        TreeSet<String> set = new TreeSet<String>();
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (en == boss || !en.hasCustomName() || en.getDistanceToEntity(boss) > 4) continue;
+            String t = norm(StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText()));
+            if (!t.isEmpty()) set.add(t);
+        }
+        String out = set.toString();
+        return out.length() > 80 ? out.substring(0, 80) : out;
+    }
+
+    /** Text without numbers, so "HP 5M/6M" and "HP 4M/6M" look the same. */
+    private String norm(String t) {
+        t = t.replaceAll("[0-9.,/%:|]", "").trim();
+        return t.length() > 60 ? t.substring(0, 60) : t;
+    }
+
+    /** Watches the boss health and runs away when it passes one of BOSS_ESCAPE_PERCENT. */
+    private void checkBossThresholds(EntityLivingBase boss) {
+        double f = bossFraction(boss);
+        if (f < 0) return;
+        for (int th : BOSS_ESCAPE_PERCENT) tryEscape(th, f);
+        for (int b = 1; b <= 19; b++) {
+            if (hitCounts[b] >= LEARN_MIN_HITS) tryEscape(b * 5 + LEARN_LEAD, f); // learned spots
+        }
+        lastBossFrac = f;
+    }
+
+    /** An attack is expected soon: tank it if your health is high enough, otherwise heal and run. */
+    private void predictedAttack(String why) {
+        float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
+        if (bigHitSize > 0 && frac >= bigHitSize + TANK_MARGIN) {
+            say(why + ": enough health to take it, attacking");
+            return;
+        }
+        escapeTicks = ESCAPE_TICKS;
+        if (healDelay == 0) heal();
+        say(why + ", dodging");
+    }
+
+    private void tryEscape(int th, double f) {
+        if (lastBossFrac * 100 > th && f * 100 <= th) {
+            predictedAttack("Boss at " + th + "%");
+        }
+    }
+
+    /** Remembers the boss HP step where you just took a big hit. */
+    private void recordBigHit() {
+        int b = (int) Math.round(lastBossFrac * 100 / 5.0);
+        if (b < 1 || b > 19 || hitSeen[b]) return; // ignore the very start of the fight
+        hitSeen[b] = true;
+        hitCounts[b]++;
+        if (hitCounts[b] == LEARN_MIN_HITS) say("Learned: boss hits hard near " + (b * 5) + "% HP");
+        saveLearning();
+    }
+
+    /** Boss health from 0 to 1: read from the "cur/max" text on its name tags, else from the mob's own health. */
+    private double bossFraction(EntityLivingBase boss) {
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!en.hasCustomName() || en.getDistanceToEntity(boss) > 4) continue;
+            Matcher m = HP_PATTERN.matcher(StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText()));
+            if (m.find()) {
+                try {
+                    double max = parseNum(m.group(2));
+                    if (max > 0) return Math.min(1.0, parseNum(m.group(1)) / max);
+                } catch (NumberFormatException ignored) { }
+            }
+        }
+        return boss.getMaxHealth() > 0 ? boss.getHealth() / boss.getMaxHealth() : -1;
+    }
+
+    private double parseNum(String t) {
+        t = t.replace(",", "");
+        double mult = 1;
+        char c = Character.toUpperCase(t.charAt(t.length() - 1));
+        if (c == 'K') mult = 1e3; else if (c == 'M') mult = 1e6; else if (c == 'B') mult = 1e9;
+        if (mult > 1) t = t.substring(0, t.length() - 1);
+        return Double.parseDouble(t) * mult;
     }
 
     /** Runs away from the nearest enemy, but never toward an edge. */
