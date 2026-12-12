@@ -41,9 +41,24 @@ jobs:
             echo "Added $cls"
             count=$((count+1))
           done < <(find . -name '*.java' ! -path './mdk/*' ! -name 'ExampleMod.java' -print0)
-          if [ "$count" -eq 0 ]; then
+          if [ "$count" -eq 0 ] && [ -z "$(find . -name 'AutoSlayerMod.part*.txt' ! -path './mdk/*' -print -quit)" ]; then
             echo "No Java mod file found in the repository"
             exit 1
+          fi
+
+      - name: Join AutoSlayerMod parts
+        run: |
+          find . -name 'AutoSlayerMod.part*.txt' ! -path './mdk/*' | sort > parts.list
+          echo "Parts found:"; cat parts.list
+          if [ -s parts.list ]; then
+            d=mdk/src/main/java/com/example/autoslayer
+            mkdir -p "$d"
+            : > "$d/AutoSlayerMod.java"
+            while IFS= read -r p; do cat "$p" >> "$d/AutoSlayerMod.java"; done < parts.list
+            echo "Joined $(wc -l < parts.list) parts into AutoSlayerMod.java: $(wc -l < "$d/AutoSlayerMod.java") lines"
+            tail -n 1 "$d/AutoSlayerMod.java"
+          else
+            echo "No AutoSlayerMod.part*.txt files, using the plain .java file"
           fi
 
       - name: Build mod
@@ -52,7 +67,12 @@ jobs:
           sed -i 's#http://files.minecraftforge.net/maven#https://maven.minecraftforge.net/#' build.gradle
           chmod +x gradlew
           ./gradlew setupCIWorkspace --stacktrace
-          ./gradlew build --stacktrace
+          set +e
+          ./gradlew build --stacktrace 2>&1 | tee ../build.log
+          rc=${PIPESTATUS[0]}
+          # show every compile error at the top of the run page (line numbers are of the joined file)
+          grep -E '\.java:[0-9]+: error:' ../build.log | sed -E 's#.*/([A-Za-z0-9_]+\.java):([0-9]+): error: (.*)#::error title=Compile error::\1 line \2: \3#' | head -n 20
+          exit $rc
 
       - name: Upload jar
         uses: actions/upload-artifact@v7
