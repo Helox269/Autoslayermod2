@@ -146,7 +146,6 @@ public class AutoSlayerMod {
     private final Map<String, Long> recentSig = new HashMap<String, Long>();  // sign -> last tick seen this fight
     private final int[] intervalCounts = new int[61];                         // seconds between big hits
     private long lastHitTick, nextDodgeTick;
-    private double bpx, bpz;
     private boolean bSwing, bScream;
     private String lastTags = "";
     private final int[] hitCounts = new int[21]; // big hits taken, per 5% step of boss HP
@@ -204,6 +203,15 @@ public class AutoSlayerMod {
     private boolean inDungeonCache;
     private EntityLivingBase cachedBoss;
     private EntityLivingBase cachedMiniboss;
+    // v3 upgraded prediction & continuous learning
+    private int dodgeLeadTicks = 0;           // adapts every fight: dodge earlier if hits still land, tighter if clean
+    private int cleanDodgeStreak = 0;
+    private double dodgeDmgTaken = 0;
+    private boolean wasDodging = false;
+    private double currentThreat = 0.0;       // 0.0 to 1.0 live threat meter
+    private int gazeLockTicks = 0;            // ticks the boss has been staring directly at you
+    private double lastBossSpeed = 0.0;
+    private long lastTelegraphDodge = -1000;
     private double tagFrac = -1;
     // Absolute boss-HP learning for attacks tied to a fixed health value (e.g. T4 Voidgloom near 76M).
     private double tagHp = -1, tagMaxHp = -1, lastObservedBossHp = -1, learnedBurstHp = -1;
@@ -230,6 +238,8 @@ public class AutoSlayerMod {
         if (next.isPressed()) {
             type = (type + 1) % MOBS.length;
             bossMode = false;
+            cachedBoss = null;
+            cachedMiniboss = null;
             release();
             say("Slayer type: " + NAMES[type]);
         }
@@ -242,6 +252,8 @@ public class AutoSlayerMod {
             enabled = dungeonMode;
             world = mc.theWorld;
             bossMode = false;
+            cachedBoss = null;
+            cachedMiniboss = null;
             runFinished = false;
             needJoin = false;
             dungeonDelay = 0;
@@ -253,6 +265,8 @@ public class AutoSlayerMod {
         dungeonMode = false;
         enabled = !enabled;
         bossMode = false;
+        cachedBoss = null;
+        cachedMiniboss = null;
         world = mc.theWorld;
         release();
         say(enabled ? "ON" : "OFF");
@@ -279,6 +293,9 @@ public class AutoSlayerMod {
             return;
         }
         if (mc.theWorld != world) {
+            Arrays.fill(hpHist, 0F);
+            cachedBoss = null;
+            cachedMiniboss = null;
             if (!dungeonMode) { enabled = false; release(); return; }
             world = mc.theWorld;
         }
@@ -290,6 +307,7 @@ public class AutoSlayerMod {
                 bigHitSize = Math.max(bigHitSize, peak / Math.max(1F, mc.thePlayer.getMaxHealth()));
                 learn(true);
             }
+            Arrays.fill(hpHist, 0F);
             if (!dungeonMode && !autoRespawn) enabled = false;
             release();
             questActive = false;    // dying fails the slayer quest; the retry loop will retake it after respawn
@@ -361,8 +379,6 @@ public class AutoSlayerMod {
                 lastHitTick = 0;
                 nextDodgeTick = 0;
                 recentSig.clear();
-                bpx = 0;
-                bpz = 0;
                 lastTags = "";
                 fightStart = tickCounter;
                 minFrac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
@@ -385,6 +401,16 @@ public class AutoSlayerMod {
                 wandDelay = 0;   // open the fight with everything off cooldown
                 iceDelay = 0;
                 swordDelay = 0;
+                gazeLockTicks = 0;
+                lastBossSpeed = 0.0;
+                currentThreat = 0.0;
+                dodgeDmgTaken = 0.0;
+                wasDodging = false;
+                lastTelegraphDodge = -1000;
+                predictedState = -1;
+                bSwing = false;
+                bScream = false;
+                tagScanTick = -1;
             }
         }
         if (mini) lastMiniTick = tickCounter;
@@ -393,9 +419,11 @@ public class AutoSlayerMod {
         if (bossMode && boss != null) brainTick(boss); // watch it every tick, even while dodging or healing
 
         if (escapeTicks > 0) {
+            wasDodging = true;
             escapeTicks--;
             retreat();
-            if (escapeTicks == 0) { // the attack has passed: counter-attack with everything
+            if (escapeTicks == 0) { // the attack has passed: evaluate dodge & counter-attack
+                evaluateDodge();
                 counterTicks = COUNTER_TICKS;
                 wandDelay = 0;
                 iceDelay = 0;
@@ -560,6 +588,7 @@ public class AutoSlayerMod {
 
     @SubscribeEvent
     public void onChat(ClientChatReceivedEvent e) {
+        if (e.message == null) return;
         String msg = StringUtils.stripControlCodes(e.message.getUnformattedText());
         if (dungeonMode && msg.contains(runEndText)) {
             runFinished = true;
@@ -614,7 +643,9 @@ public class AutoSlayerMod {
     }
 
     private boolean scanDungeon() {
+        if (mc.theWorld == null) return false;
         Scoreboard sb = mc.theWorld.getScoreboard();
+        if (sb == null) return false;
         ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
         if (obj == null) return false;
         Collection<Score> scores = sb.getSortedScores(obj);
@@ -647,7 +678,8 @@ public class AutoSlayerMod {
                     HUD_X, HUD_Y + 30, 0xFF5555);
             String plan = memoryReady() && goalCell >= 0 ? "stand " + zoneName(goalCell) : "scouting safe spots";
             mc.fontRendererObj.drawStringWithShadow("Plan: " + plan + " | boss is " + STATES[bState]
-                + (predictedState >= 0 ? " -> " + STATES[predictedState] : "") + bossEta(), HUD_X, HUD_Y + 40, 0xFFAA00);
+                + (predictedState >= 0 ? " -> " + STATES[predictedState] : "")
+                + " | Threat " + Math.round(currentThreat * 100) + "%" + bossEta(), HUD_X, HUD_Y + 40, 0xFFAA00);
         }
         mc.fontRendererObj.drawStringWithShadow("Bosses " + bossKills + " | Deaths " + deaths + sessionText(), HUD_X, HUD_Y + 20, 0xFFFFFF);
     }
@@ -759,6 +791,8 @@ public class AutoSlayerMod {
         learnedBurstTriggered = false;
         nextDodgeTick = 0;
         goalCell = -1;
+        dodgeLeadTicks = 0;
+        cleanDodgeStreak = 0;
     }
 
     private static String joinD(double[] a) {
@@ -776,13 +810,13 @@ public class AutoSlayerMod {
     private static void parseD(String s, double[] a) {
         if (s.isEmpty()) return;
         String[] p = s.split(",");
-        for (int i = 0; i < a.length && i < p.length; i++) a[i] = Double.parseDouble(p[i].trim());
+        for (int i = 0; i < a.length && i < p.length; i++) { try { a[i] = Double.parseDouble(p[i].trim()); } catch (NumberFormatException ignored) { } }
     }
 
     private static void parseI(String s, int[] a) {
         if (s.isEmpty()) return;
         String[] p = s.split(",");
-        for (int i = 0; i < a.length && i < p.length; i++) a[i] = Integer.parseInt(p[i].trim());
+        for (int i = 0; i < a.length && i < p.length; i++) { try { a[i] = Integer.parseInt(p[i].trim()); } catch (NumberFormatException ignored) { } }
     }
 
     private void saveLearning() {
@@ -809,6 +843,7 @@ public class AutoSlayerMod {
             pr.setProperty("winStreak", String.valueOf(winStreak));
             pr.setProperty("tankExtra", String.valueOf(tankExtra));
             pr.setProperty("escapeExtra", String.valueOf(escapeExtra));
+            pr.setProperty("dodgeLeadTicks", String.valueOf(dodgeLeadTicks));
             pr.setProperty("kiteNoHeal", String.valueOf(kiteNoHeal));
             pr.setProperty("phaseCare", joinD(phaseCare));
             pr.setProperty("cellPenalty", joinD(cellPenalty));
@@ -826,8 +861,12 @@ public class AutoSlayerMod {
             File f = profileFile(profileKey);
             f.getParentFile().mkdirs();
             File tmp = new File(f.getPath() + ".tmp"); // write aside first so a crash cannot ruin the memory
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
+            FileOutputStream out = null;
+            try {
+                out = new FileOutputStream(tmp);
                 pr.store(out, "AutoSlayer memory: " + profileKey);
+            } finally {
+                if (out != null) try { out.close(); } catch (Exception ignored2) { }
             }
             if (f.exists()) f.delete();
             tmp.renameTo(f);
@@ -844,8 +883,12 @@ public class AutoSlayerMod {
                 legacy = true;
             }
             Properties pr = new Properties();
-            try (FileInputStream in = new FileInputStream(f)) {
+            FileInputStream in = null;
+            try {
+                in = new FileInputStream(f);
                 pr.load(in);
+            } finally {
+                if (in != null) try { in.close(); } catch (Exception ignored2) { }
             }
             healBelow = Float.parseFloat(pr.getProperty("healBelow", String.valueOf(healBelow)));
             delayIdx = Math.max(0, Math.min(ATTACK_DELAYS.length - 1, Integer.parseInt(pr.getProperty("delayIdx", String.valueOf(delayIdx)))));
@@ -867,6 +910,7 @@ public class AutoSlayerMod {
             winStreak = Integer.parseInt(pr.getProperty("winStreak", "0"));
             tankExtra = Float.parseFloat(pr.getProperty("tankExtra", "0"));
             escapeExtra = Integer.parseInt(pr.getProperty("escapeExtra", "0"));
+            dodgeLeadTicks = Integer.parseInt(pr.getProperty("dodgeLeadTicks", "0"));
             kiteNoHeal = Boolean.parseBoolean(pr.getProperty("kiteNoHeal", "false"));
             parseD(pr.getProperty("phaseCare", ""), phaseCare);
             parseD(pr.getProperty("cellPenalty", ""), cellPenalty);
@@ -890,11 +934,15 @@ public class AutoSlayerMod {
             File f = new File(mc.mcDataDir, "config/autoslayer/history.csv");
             f.getParentFile().mkdirs();
             boolean fresh = !f.exists();
-            try (FileWriter w = new FileWriter(f, true)) {
+            FileWriter w = null;
+            try {
+                w = new FileWriter(f, true);
                 if (fresh) w.write("time,profile,result,seconds,lowest_hp_pct,heal_at_pct,hit_every_ticks,biggest_hit_pct,known_signs,hit_interval_s\n");
                 w.write(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date()) + "," + profileKey + ","
                         + (died ? "died" : "won") + "," + ticks / 20 + "," + Math.round(minFrac * 100) + "," + Math.round(healBelow * 100) + ","
                         + ATTACK_DELAYS[delayIdx] + "," + Math.round(bigHitSize * 100) + "," + knownSigns() + "," + bestInterval() + "\n");
+            } finally {
+                if (w != null) try { w.close(); } catch (Exception ignored2) { }
             }
         } catch (Exception ignored) { }
     }
@@ -1028,7 +1076,7 @@ public class AutoSlayerMod {
         }
         lastHitTick = tickCounter;
         int iv = bestInterval();
-        nextDodgeTick = iv > 0 ? tickCounter + iv * 20L - 40 - 10L * caution : 0; // start running 2 seconds early (more after deaths)
+        nextDodgeTick = iv > 0 ? tickCounter + iv * 20L - 40 - 10L * caution - dodgeLeadTicks : 0; // start running early (adapts every fight)
         for (Map.Entry<String, Long> en : recentSig.entrySet()) {
             if (tickCounter - en.getValue() <= SIG_WINDOW) {
                 int[] st = sig.get(en.getKey());
@@ -1072,7 +1120,7 @@ public class AutoSlayerMod {
         return n;
     }
 
-    /** Looks for signs from the boss each tick. */
+    /** Looks for real-time animation, gaze, and motion telegraphs from the boss each tick. */
     private void watchBoss(EntityLivingBase boss) {
         boolean sw = boss.isSwingInProgress;
         if (sw && !bSwing) signal("SWING");
@@ -1082,11 +1130,88 @@ public class AutoSlayerMod {
             if (sc && !bScream) signal("SCREAM");
             bScream = sc;
         }
+        // Leap / vertical launch telegraph
+        if (!boss.onGround && boss.motionY > 0.35) {
+            signal("TELEGRAPH:LEAP");
+        }
+        // Gaze-lock telegraph: boss staring straight at you while winding up
+        double dx = mc.thePlayer.posX - boss.posX;
+        double dz = mc.thePlayer.posZ - boss.posZ;
+        double angleToMe = wrap360(Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        double headDiff = Math.abs(((angleToMe - wrap360(boss.rotationYawHead) + 540.0) % 360.0) - 180.0);
+        if (headDiff < 18.0 && mc.thePlayer.getDistanceToEntity(boss) < 10.0) {
+            gazeLockTicks++;
+            if (gazeLockTicks == 15 && stillTicks >= 6) {
+                signal("TELEGRAPH:GAZE_WINDUP");
+            }
+        } else {
+            gazeLockTicks = 0;
+        }
+        // Sudden acceleration / lunge telegraph
+        double speed = Math.hypot(boss.motionX, boss.motionZ);
+        if (speed > 0.55 && lastBossSpeed < 0.2 && radialAvg > 0.05) {
+            signal("TELEGRAPH:LUNGE");
+        }
+        lastBossSpeed = speed;
+
         String tags = tagText(boss);
         if (!tags.equals(lastTags)) {
             lastTags = tags;
             signal("TAG:" + tags);
         }
+        updateThreatScore(boss);
+    }
+
+    /** Computes a live 0.0-1.0 threat score from boss state, timer, and telegraphs, triggering early dodges. */
+    private void updateThreatScore(EntityLivingBase boss) {
+        double threat = 0.0;
+        // 1. Approaching learned hit interval
+        if (nextDodgeTick > 0) {
+            long ticksLeft = nextDodgeTick - tickCounter;
+            if (ticksLeft > 0 && ticksLeft <= 30 + dodgeLeadTicks) {
+                threat += 0.45 * (1.0 - (double) ticksLeft / (30.0 + dodgeLeadTicks));
+            }
+        }
+        // 2. Boss in a historically painful movement state
+        double totD = 0, totT = 0;
+        for (int i = 0; i < 7; i++) { totD += stateDmg[i]; totT += stateTicks[i]; }
+        double avgRate = totT > 0 ? Math.max(totD / totT, 0.0002) : 0.0005;
+        if (stateTicks[bState] >= 30) {
+            double curRate = stateDmg[bState] / stateTicks[bState];
+            if (curRate > avgRate * 1.5) threat += 0.35;
+        }
+        // 3. High-confidence dangerous next-state prediction
+        if (predictedState >= 0 && stateTicks[predictedState] >= 30) {
+            double predRate = stateDmg[predictedState] / stateTicks[predictedState];
+            if (predRate > avgRate * 1.6) threat += 0.35;
+        }
+        // 4. Physical windup cues
+        if (gazeLockTicks >= 12 && stillTicks >= 6) threat += 0.25;
+        if (boss.isSwingInProgress && mc.thePlayer.getDistanceToEntity(boss) < 5.0) threat += 0.2;
+
+        currentThreat = Math.min(1.0, threat);
+        if (currentThreat >= 0.78 && escapeTicks == 0 && panicTicks == 0 && tickCounter - lastTelegraphDodge > 60) {
+            lastTelegraphDodge = tickCounter;
+            predictedAttack("High threat (" + Math.round(currentThreat * 100) + "%)");
+        }
+    }
+
+    /** Evaluates whether the dodge that just finished prevented damage, and adapts dodge timing. */
+    private void evaluateDodge() {
+        if (!wasDodging) return;
+        wasDodging = false;
+        if (dodgeDmgTaken >= 0.20) {
+            dodgeLeadTicks = Math.min(30, dodgeLeadTicks + 5);
+            cleanDodgeStreak = 0;
+            say("Hit during dodge: dodging earlier next time (lead +" + dodgeLeadTicks + "t)");
+        } else if (dodgeDmgTaken < 0.05) {
+            cleanDodgeStreak++;
+            if (cleanDodgeStreak >= 3 && dodgeLeadTicks > 0) {
+                dodgeLeadTicks = Math.max(0, dodgeLeadTicks - 2);
+                cleanDodgeStreak = 0;
+            }
+        }
+        dodgeDmgTaken = 0.0;
     }
 
     /** One pass over the name tags around the boss gives both its health text and its tag fingerprint. */
@@ -1193,7 +1318,9 @@ public class AutoSlayerMod {
     }
 
     private double parseNum(String t) {
-        t = t.replace(",", "");
+        if (t == null || t.isEmpty()) return 0;
+        t = t.replace(",", "").trim();
+        if (t.isEmpty()) return 0;
         double mult = 1;
         char c = Character.toUpperCase(t.charAt(t.length() - 1));
         if (c == 'K') mult = 1e3; else if (c == 'M') mult = 1e6; else if (c == 'B') mult = 1e9;
@@ -1378,6 +1505,7 @@ public class AutoSlayerMod {
             stateDmg[bState] += d;
             fightCellDmg[lastCell] += d;
             fightPhaseDmg[phaseNow()] += d;
+            if (escapeTicks > 0 || wasDodging) dodgeDmgTaken += d;
         }
         dmgHist[dmgIdx] = dTick;
         dmgIdx = (dmgIdx + 1) % dmgHist.length;
@@ -1414,8 +1542,6 @@ public class AutoSlayerMod {
         bpy = boss.posY;
         airTicks = (!boss.onGround && Math.abs(vy) > 0.12) ? airTicks + 1 : 0;
         stillTicks = step < 0.02 ? stillTicks + 1 : 0;
-        bpx = boss.posX;
-        bpz = boss.posZ;
 
         int st;
         if (disp3 > TELEPORT_MOVE) st = S_TELEPORT;
@@ -1467,11 +1593,17 @@ public class AutoSlayerMod {
         // Only trust a sequence after at least 3 observations and 65% agreement.
         // Still/wind-up, dash and teleport are treated as danger signals.
         if (total >= 3 && bestState >= 0 && bestCount * 100 >= total * 65) {
-            // Keep the prediction for the HUD/learning log only. Movement-state guesses
-            // are not reliable enough to trigger a full retreat by themselves.
-            if (tickCounter - lastSequencePrediction >= 100) {
+            if (tickCounter - lastSequencePrediction >= 80) {
                 lastSequencePrediction = tickCounter;
                 signal("OBSERVED:" + STATES[prevState] + ">" + STATES[bState] + ">" + STATES[bestState]);
+                // Actively pre-dodge if the predicted next state is proven dangerous
+                double totD = 0, totT = 0;
+                for (int i = 0; i < 7; i++) { totD += stateDmg[i]; totT += stateTicks[i]; }
+                double avgRate = totT > 0 ? Math.max(totD / totT, 0.0002) : 0.0005;
+                boolean dangerousState = stateTicks[bestState] >= 40 && (stateDmg[bestState] / stateTicks[bestState]) > avgRate * 1.8;
+                if (dangerousState && escapeTicks == 0 && panicTicks == 0) {
+                    predictedAttack("Predicted dangerous " + STATES[bestState]);
+                }
             }
         }
     }
@@ -1753,8 +1885,12 @@ public class AutoSlayerMod {
             File f = new File(mc.mcDataDir, "config/autoslayer/settings.properties");
             Properties pr = new Properties();
             if (f.exists()) {
-                try (FileInputStream in = new FileInputStream(f)) {
+                FileInputStream in = null;
+                try {
+                    in = new FileInputStream(f);
                     pr.load(in);
+                } finally {
+                    if (in != null) try { in.close(); } catch (Exception ignored2) { }
                 }
             }
             healItem = opt(pr, "healItem", healItem);
@@ -1776,8 +1912,12 @@ public class AutoSlayerMod {
             autoRespawn = Boolean.parseBoolean(opt(pr, "autoRespawn", String.valueOf(autoRespawn)));
             showHud = Boolean.parseBoolean(opt(pr, "showHud", String.valueOf(showHud)));
             f.getParentFile().mkdirs();
-            try (FileOutputStream out = new FileOutputStream(f)) {
+            FileOutputStream out = null;
+            try {
+                out = new FileOutputStream(f);
                 pr.store(out, "AutoSlayer settings. minibossNames=comma-separated distinctive overhead-name parts; mini-bosses are not the real slayer boss. Restart after editing.");
+            } finally {
+                if (out != null) try { out.close(); } catch (Exception ignored2) { }
             }
         } catch (Exception ignored) { }
     }
