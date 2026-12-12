@@ -18,6 +18,7 @@ import net.minecraft.scoreboard.ScoreObjective;
 import net.minecraft.scoreboard.ScorePlayerTeam;
 import net.minecraft.scoreboard.Scoreboard;
 import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.util.BlockPos;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.StringUtils;
 import net.minecraft.util.Vec3;
@@ -74,6 +75,7 @@ public class AutoSlayerMod {
     private static final double SWORD_ABILITY_RANGE = 8.0;         // use it when the target is this close
     private static final int SNEAK_COOLDOWN = 100;                 // ticks between sneak abilities (100 = 5 seconds)
     private static final int SNEAK_TICKS = 6;                      // how long to hold sneak
+    private static final float BURST_DROP = 0.35F;               // losing this much health in 1 second = big hit, escape
     private static final float LOW_HP_STOP = 0.2F;               // stop fighting below 20% health until it recovers
     private static final int HUD_X = 4, HUD_Y = 4;                // where the status text is drawn
     private static final float HEAL_BELOW = 0.6F;                 // heal under 60% health
@@ -104,7 +106,8 @@ public class AutoSlayerMod {
     private long tickCounter, fightStart;
     private float minFrac = 1F;
     private int bossKills, deaths;
-    private int swordDelay, sneakDelay, sneakTicks, iceDelay;
+    private int swordDelay, sneakDelay, sneakTicks, iceDelay, panicTicks, hpIdx;
+    private final float[] hpHist = new float[20]; // health over the last second
     private int floorIdx, dungeonDelay;
 
     @Mod.EventHandler
@@ -176,6 +179,15 @@ public class AutoSlayerMod {
         if (ignoreTicks > 0) ignoreTicks--;
         if (aotvDelay > 0) aotvDelay--;
         tickCounter++;
+        float hpNow = mc.thePlayer.getHealth();
+        float hpOld = hpHist[hpIdx];
+        hpHist[hpIdx] = hpNow;
+        hpIdx = (hpIdx + 1) % hpHist.length;
+        if (bossMode && panicTicks == 0 && hpOld > 0 && (hpOld - hpNow) / mc.thePlayer.getMaxHealth() >= BURST_DROP) {
+            panicTicks = 40; // 2 seconds of escaping
+            healDelay = 0;
+            say("Big hit! Escaping");
+        }
         if (swordDelay > 0) swordDelay--;
         if (iceDelay > 0) iceDelay--;
         if (sneakDelay > 0) sneakDelay--;
@@ -186,21 +198,19 @@ public class AutoSlayerMod {
         if (inFight) minFrac = Math.min(minFrac, mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth());
         if (dungeonMode && handleDungeon()) return;
 
+        if (panicTicks > 0) {
+            panicTicks--;
+            if (healDelay == 0) { heal(); return; }
+            retreat();
+            return;
+        }
+
         if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < (bossMode ? Math.min(0.9F, healBelow + 0.1F) : healBelow) && healDelay == 0) {
             heal();
             return;
         }
         if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < LOW_HP_STOP) {
-            release();
-            // Too low: run away from the nearest enemy while healing and regen bring you back up
-            EntityLivingBase threat = nearestMob(mc.thePlayer, 12.0);
-            if (threat != null) {
-                double rx = threat.posX - mc.thePlayer.posX;
-                double rz = threat.posZ - mc.thePlayer.posZ;
-                mc.thePlayer.rotationYaw = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
-                press(mc.gameSettings.keyBindForward, true);
-                press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
-            }
+            retreat(); // too low: run away while healing and regen bring you back up
             return;
         }
 
@@ -389,6 +399,7 @@ public class AutoSlayerMod {
         double reach = eyes.distanceTo(near);
 
         boolean wantMove = reach > (bossMode ? 2.4 : 1.8);
+        if (!groundAhead(mc.thePlayer.rotationYaw, 1.2, 4)) wantMove = false; // don't walk off the edge
         boolean above = bb.minY - mc.thePlayer.posY > 0.5;
         press(mc.gameSettings.keyBindForward, wantMove);
         press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally || (above && flat < 3.5));
@@ -422,7 +433,8 @@ public class AutoSlayerMod {
         }
 
         // Travel: teleport toward a far target. Aim for one tick first so the server has the right angle.
-        if (aotvDelay == 0 && reach > AOTV_DISTANCE && findSlot(AOTV) >= 0) {
+        if (aotvDelay == 0 && reach > AOTV_DISTANCE && findSlot(AOTV) >= 0
+                && groundAhead(mc.thePlayer.rotationYaw, 11.0, 10)) {
             if (aotvAimed) {
                 useItem(AOTV);
                 aotvAimed = false;
@@ -462,6 +474,33 @@ public class AutoSlayerMod {
             orbDelay = ORB_COOLDOWN;
             useItem(ORB);
         }
+    }
+
+    /** Runs away from the nearest enemy, but never toward an edge. */
+    private void retreat() {
+        release();
+        EntityLivingBase threat = nearestMob(mc.thePlayer, 12.0);
+        if (threat == null) return;
+        double rx = threat.posX - mc.thePlayer.posX;
+        double rz = threat.posZ - mc.thePlayer.posZ;
+        float yaw = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
+        mc.thePlayer.rotationYaw = yaw;
+        if (groundAhead(yaw, 1.2, 4)) {
+            press(mc.gameSettings.keyBindForward, true);
+            press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
+        }
+    }
+
+    /** True if there is a solid block within `depth` blocks below the spot `dist` blocks ahead (no void). */
+    private boolean groundAhead(double yaw, double dist, int depth) {
+        double rad = Math.toRadians(yaw);
+        double x = mc.thePlayer.posX - Math.sin(rad) * dist;
+        double z = mc.thePlayer.posZ + Math.cos(rad) * dist;
+        int by = (int) Math.floor(mc.thePlayer.posY);
+        for (int i = 0; i <= depth; i++) {
+            if (!mc.theWorld.isAirBlock(new BlockPos(x, by - i, z))) return true;
+        }
+        return false;
     }
 
     private void heal() {
