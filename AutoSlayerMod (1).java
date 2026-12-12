@@ -23,6 +23,7 @@ import net.minecraft.util.StringUtils;
 import net.minecraft.util.Vec3;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.client.event.ClientChatReceivedEvent;
+import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.fml.client.registry.ClientRegistry;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.common.event.FMLInitializationEvent;
@@ -63,6 +64,8 @@ public class AutoSlayerMod {
     private static final String JOIN_COMMAND = "/joindungeon %s"; // %s = floor name
     private static final String DUNGEON_TEXT = "The Catacombs";   // shown on the scoreboard inside a dungeon
     private static final String RUN_END_TEXT = "Team Score";      // chat line when a run ends
+    private static final float LOW_HP_STOP = 0.2F;               // stop fighting below 20% health until it recovers
+    private static final int HUD_X = 4, HUD_Y = 4;                // where the status text is drawn
     private static final float HEAL_BELOW = 0.6F;                 // heal under 60% health
     private static final double RANGE = 20.0;
 
@@ -90,6 +93,7 @@ public class AutoSlayerMod {
     private boolean inFight;
     private long tickCounter, fightStart;
     private float minFrac = 1F;
+    private int bossKills, deaths;
     private int floorIdx, dungeonDelay;
 
     @Mod.EventHandler
@@ -166,6 +170,10 @@ public class AutoSlayerMod {
 
         if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < healBelow && healDelay == 0) {
             heal();
+            return;
+        }
+        if (mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth() < LOW_HP_STOP) {
+            release(); // too low: stand still until healing or regen brings you back up
             return;
         }
 
@@ -256,12 +264,27 @@ public class AutoSlayerMod {
         return false;
     }
 
+    @SubscribeEvent
+    public void onRender(RenderGameOverlayEvent.Post e) {
+        if (e.type != RenderGameOverlayEvent.ElementType.TEXT || !enabled || mc.thePlayer == null) return;
+        float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
+        String state = frac < LOW_HP_STOP ? "Low HP, waiting"
+                : dungeonDelay > 0 ? "Joining / waiting"
+                : bossMode ? "Boss fight" : "Farming";
+        String what = dungeonMode ? "Dungeon " + FLOORS[floorIdx] : NAMES[type];
+        mc.fontRendererObj.drawStringWithShadow("AutoSlayer ON: " + what + " | " + state, HUD_X, HUD_Y, 0x55FF55);
+        mc.fontRendererObj.drawStringWithShadow("Heal at " + Math.round(healBelow * 100) + "% | hit every "
+                + ATTACK_DELAYS[delayIdx] + " ticks", HUD_X, HUD_Y + 10, 0xFFFFFF);
+        mc.fontRendererObj.drawStringWithShadow("Bosses " + bossKills + " | Deaths " + deaths, HUD_X, HUD_Y + 20, 0xFFFFFF);
+    }
+
     /** Called when a boss fight ends (or you die): adjusts healing and attack speed for the next one. */
     private void learn(boolean died) {
         long ticks = tickCounter - fightStart;
         inFight = false;
         if (!died && ticks < 100) return; // too short to learn from
 
+        if (died) deaths++; else bossKills++;
         String note = "";
         if (died || minFrac < 0.25F) {
             healBelow = Math.min(0.85F, healBelow + 0.1F);
