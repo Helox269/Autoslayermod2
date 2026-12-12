@@ -1,3 +1,92 @@
+
+    private static String joinD(double[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < a.length; i++) sb.append(i > 0 ? "," : "").append(a[i]);
+        return sb.toString();
+    }
+
+    private static String joinI(int[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < a.length; i++) sb.append(i > 0 ? "," : "").append(a[i]);
+        return sb.toString();
+    }
+
+    private static void parseD(String s, double[] a) {
+        if (s.isEmpty()) return;
+        String[] p = s.split(",");
+        for (int i = 0; i < a.length && i < p.length; i++) { try { a[i] = Double.parseDouble(p[i].trim()); } catch (NumberFormatException ignored) { } }
+    }
+
+    private static void parseI(String s, int[] a) {
+        if (s.isEmpty()) return;
+        String[] p = s.split(",");
+        for (int i = 0; i < a.length && i < p.length; i++) { try { a[i] = Integer.parseInt(p[i].trim()); } catch (NumberFormatException ignored) { } }
+    }
+
+    private void saveLearning() {
+        if (profileKey.isEmpty()) return;
+        try {
+            Properties pr = new Properties();
+            pr.setProperty("healBelow", String.valueOf(healBelow));
+            pr.setProperty("delayIdx", String.valueOf(delayIdx));
+            for (int i = 0; i < fightTime.length; i++) pr.setProperty("time" + i, String.valueOf(fightTime[i]));
+            pr.setProperty("hits", joinI(hitCounts));
+            pr.setProperty("iv", joinI(intervalCounts));
+            pr.setProperty("bigHit", String.valueOf(bigHitSize));
+            pr.setProperty("learnedBurstHp", String.valueOf(learnedBurstHp));
+            pr.setProperty("cellDmg", joinD(cellDmg));
+            pr.setProperty("cellTime", joinD(cellTime));
+            pr.setProperty("stateDmg", joinD(stateDmg));
+            pr.setProperty("stateTicks", joinD(stateTicks));
+            pr.setProperty("trans", joinI(trans));
+            pr.setProperty("seqTrans", joinI(seqTrans));
+            pr.setProperty("kills", String.valueOf(bossKills));
+            pr.setProperty("deaths", String.valueOf(deaths));
+            pr.setProperty("fightTicks", String.valueOf(totalFightTicks));
+            pr.setProperty("caution", String.valueOf(caution));
+            pr.setProperty("winStreak", String.valueOf(winStreak));
+            pr.setProperty("tankExtra", String.valueOf(tankExtra));
+            pr.setProperty("escapeExtra", String.valueOf(escapeExtra));
+            pr.setProperty("dodgeLeadTicks", String.valueOf(dodgeLeadTicks));
+            pr.setProperty("kiteNoHeal", String.valueOf(kiteNoHeal));
+            pr.setProperty("phaseCare", joinD(phaseCare));
+            pr.setProperty("cellPenalty", joinD(cellPenalty));
+            StringBuilder dl = new StringBuilder();
+            for (String d : deathLog) dl.append(dl.length() > 0 ? ";" : "").append(d);
+            pr.setProperty("deathLog", dl.toString());
+            pr.setProperty("bestDungeonRunMs", String.valueOf(bestDungeonRunMs));
+            pr.setProperty("dungeonRushBonus", String.valueOf(dungeonRushBonus));
+            pr.setProperty("dungeonRuns", String.valueOf(dungeonRuns));
+            pr.setProperty("dungeonDeaths", String.valueOf(dungeonDeaths));
+            StringBuilder ds = new StringBuilder();
+            for (double[] sp : dungeonDangerSpots) {
+                if (ds.length() > 0) ds.append(";");
+                ds.append(Math.round(sp[0] * 10.0) / 10.0).append(",").append(Math.round(sp[1] * 10.0) / 10.0).append(",").append(Math.round(sp[2] * 100.0) / 100.0);
+            }
+            pr.setProperty("dungeonDangerSpots", ds.toString());
+            int n = 0;
+            for (Map.Entry<String, int[]> en : sig.entrySet()) {
+                if (en.getValue()[1] > 0 && n < 200) {
+                    pr.setProperty("sig" + n, en.getKey().replace("|", "/") + "|" + en.getValue()[0] + "|" + en.getValue()[1]);
+                    n++;
+                }
+            }
+            pr.setProperty("sigCount", String.valueOf(n));
+            File f = profileFile(profileKey);
+            f.getParentFile().mkdirs();
+            File tmp = new File(f.getPath() + ".tmp"); // write aside first so a crash cannot ruin the memory
+            FileOutputStream out = null;
+            try {
+                out = new FileOutputStream(tmp);
+                pr.store(out, "AutoSlayer memory: " + profileKey);
+            } finally {
+                if (out != null) try { out.close(); } catch (Exception ignored2) { }
+            }
+            if (f.exists()) f.delete();
+            tmp.renameTo(f);
+        } catch (Exception ignored) { }
+    }
+
     private void loadLearning() {
         try {
             File f = profileFile(profileKey);
@@ -141,7 +230,7 @@
     }
 
     /** Finds a newly placed beacon block, beacon ArmorStand, or falling beacon (Yang Glyph) near the fight. */
-    private BlockPos findBossBeacon(EntityLivingBase anchor, boolean deep) {
+    private BlockPos findBossBeacon(EntityLivingBase anchor) {
         if (activeBeacon != null) {
             if (!isBeaconStillPresent(activeBeacon)) {
                 say("Beacon picked up!");
@@ -169,7 +258,6 @@
             double anchorDist = anchor.getDistance(bx, by, bz);
             double playerDist = mc.thePlayer.getDistance(bx, by, bz);
             if (anchorDist > 32.0 && playerDist > 32.0) continue;
-            if (!deep && playerDist > 10.0) continue;   // no boss: only a beacon right next to us counts
             if (playerDist < bestDist) {
                 bestDist = playerDist;
                 best = pos;
@@ -180,7 +268,6 @@
             for (Entity en : mc.theWorld.loadedEntityList) {
                 if (!isBeaconStand(en) && !isBeaconFalling(en)) continue;
                 if (Math.abs(en.posY - mc.thePlayer.posY) > 10.0) continue;
-                if (!deep && mc.thePlayer.getDistanceToEntity(en) > 10.0) continue;
                 BlockPos pos = new BlockPos(Math.floor(en.posX), Math.floor(en.posY), Math.floor(en.posZ));
                 if (ignoredBeacons.contains(pos)) continue;
                 double playerDist = mc.thePlayer.getDistanceToEntity(en);
@@ -190,15 +277,15 @@
                 }
             }
         }
-        // 3. Block scan (only during a real boss fight, smaller area, every 5 ticks: it is the heaviest loop in the mod)
-        if (deep && best == null && tickCounter - beaconScanTick >= 5) {
+        // 3. Reliable block scan every 3 ticks around the anchor (boss or player)
+        if (best == null && tickCounter - beaconScanTick >= 3) {
             beaconScanTick = tickCounter;
             int cx = (int) Math.floor(anchor.posX);
             int cy = (int) Math.floor(anchor.posY);
             int cz = (int) Math.floor(anchor.posZ);
-            for (int x = cx - 14; x <= cx + 14; x++) {
-                for (int y = cy - 5; y <= cy + 5; y++) {
-                    for (int z = cz - 14; z <= cz + 14; z++) {
+            for (int x = cx - 22; x <= cx + 22; x++) {
+                for (int y = cy - 7; y <= cy + 7; y++) {
+                    for (int z = cz - 22; z <= cz + 22; z++) {
                         BlockPos pos = new BlockPos(x, y, z);
                         if (mc.theWorld.getBlockState(pos).getBlock() != Blocks.beacon) continue;
                         if (ignoredBeacons.contains(pos)) continue;
@@ -288,7 +375,6 @@
         int slot = findSword();
         if (slot >= 0) {
             mc.thePlayer.inventory.currentItem = slot;
-            trySwapBackupSword();
         }
 
         // Aim at the middle of the mob's body (Endermen are tall)
@@ -611,6 +697,7 @@
                 }
             }
             if (en == boss) continue;
+            if (!hasLetter(raw)) continue; // ignore damage-number holograms
             String t = norm(raw);
             if (!t.isEmpty()) set.add(t);
         }
@@ -627,6 +714,15 @@
     }
 
     /** Text without numbers, so "HP 5M/6M" and "HP 4M/6M" look the same. */
+    private static boolean hasLetter(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
+        }
+        return false;
+    }
+
     private String norm(String t) {
         t = t.replaceAll("[0-9.,/%:|]", "").trim();
         return t.length() > 60 ? t.substring(0, 60) : t;
@@ -780,142 +876,3 @@
         questRetryAt = System.currentTimeMillis() + 15000; // no "quest started" by then: send again
         say("Taking " + NAMES[type] + " tier " + questTier + " quest");
     }
-
-    /** Runs away from the nearest enemy, but never toward an edge. */
-    private void retreat() {
-        release();
-        EntityLivingBase threat = bossMode ? (cachedBoss != null ? cachedBoss : cachedMiniboss) : null;
-        if (threat == null) threat = nearestMob(mc.thePlayer, 12.0);
-        if (threat == null) return;
-        double rx = threat.posX - mc.thePlayer.posX;
-        double rz = threat.posZ - mc.thePlayer.posZ;
-        float away = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
-        float[] turns = {0F, 40F, -40F, 80F, -80F, 130F, -130F}; // straight away first, then around walls and edges
-        for (float turn : turns) {
-            float yaw = away + turn;
-            if (groundAhead(yaw, 1.2, 4)) {
-                mc.thePlayer.rotationYaw = yaw;
-                press(mc.gameSettings.keyBindForward, true);
-                press(mc.gameSettings.keyBindSprint, true);
-                if (!mc.thePlayer.isSprinting() && !mc.thePlayer.isCollidedHorizontally) {
-                    mc.thePlayer.setSprinting(true);
-                }
-                press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
-                return;
-            }
-        }
-    }
-
-    /** True if there is a solid block within `depth` blocks below the spot `dist` blocks ahead (no void). */
-    private boolean groundAhead(double yaw, double dist, int depth) {
-        double rad = Math.toRadians(yaw);
-        double x = mc.thePlayer.posX - Math.sin(rad) * dist;
-        double z = mc.thePlayer.posZ + Math.cos(rad) * dist;
-        int by = (int) Math.floor(mc.thePlayer.posY);
-        for (int i = 0; i <= depth; i++) {
-            BlockPos p = new BlockPos(x, by - i, z);
-            if (mc.theWorld.isAirBlock(p)) continue;
-            Block b = mc.theWorld.getBlockState(p).getBlock();
-            if (b == Blocks.lava || b == Blocks.flowing_lava || b == Blocks.fire || b == Blocks.cactus) return false;
-            if (dungeonMode && i == 0 && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < 0.65F) {
-                if (b == Blocks.stone_pressure_plate || b == Blocks.wooden_pressure_plate
-                        || b == Blocks.heavy_weighted_pressure_plate || b == Blocks.light_weighted_pressure_plate) {
-                    return false; // avoid obvious dungeon floor trap plates when low HP
-                }
-            }
-            return true;
-        }
-        return false;
-    }
-
-
-    /** True if a 2-block-tall solid wall blocks walking straight ahead (not a 1-block step-up). */
-    private boolean isWallAhead(double yaw, double dist) {
-        double rad = Math.toRadians(yaw);
-        double x = mc.thePlayer.posX - Math.sin(rad) * dist;
-        double z = mc.thePlayer.posZ + Math.cos(rad) * dist;
-        int by = (int) Math.floor(mc.thePlayer.posY);
-        BlockPos feet = new BlockPos(x, by, z);
-        BlockPos head = new BlockPos(x, by + 1, z);
-        return !mc.theWorld.isAirBlock(feet) && !mc.theWorld.isAirBlock(head);
-    }
-
-    /** Looks left/right for a clear, non-void direction around a wall so we do not blindly walk into it. */
-    private float findClearYaw(float baseYaw) {
-        float[] offsets = {35F, -35F, 65F, -65F, 95F, -95F};
-        for (float off : offsets) {
-            float cand = baseYaw + off;
-            if (!isWallAhead(cand, 1.2) && groundAhead(cand, 1.2, 4)) return cand;
-        }
-        return Float.NaN;
-    }
-
-    /** Startup hotbar check: warns once in chat if key combat/healing/travel items are missing. */
-    private void checkEquipment() {
-        if (mc.thePlayer == null) return;
-        List<String> missing = new ArrayList<String>();
-        if (findSword() < 0) missing.add("weapon");
-        if (findSlot(healItem) < 0 && findSlot(healPotion) < 0) missing.add(healItem);
-        if (aotvItem != null && !aotvItem.isEmpty() && findSlot(aotvItem) < 0) missing.add(aotvItem);
-        if (!missing.isEmpty()) {
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < missing.size(); i++) sb.append(i > 0 ? ", " : "").append(missing.get(i));
-            say("Equipment warning - missing in hotbar: " + sb);
-        } else {
-            say("Equipment check OK (weapon, heal, travel ready)");
-        }
-    }
-
-    private void heal() {
-        healDelay = healDelayTicks; // about 7 seconds; match your wand's heal duration
-        if (useItem(healItem)) return;
-        if (useItem(healPotion)) { potionDelay = 60; return; }   // backup: splash/potion of healing
-        say("No healing item in hotbar"); healDelay = 200;
-        if (tickCounter - lastNoHealAlertTick > 600) {
-            lastNoHealAlertTick = tickCounter;
-            sendWebhook("**Warning** - No healing item or backup potion found in hotbar!");
-        }
-    }
-
-    // ---- Session limits, notifications, loot & weapon upkeep ----
-
-    /** Stops the bot when a configured kill/death target is hit (0 = no limit). */
-    private void checkStop() {
-        if (stopAfterKills > 0 && bossKills >= stopAfterKills) stopBot("kill target reached (" + stopAfterKills + " bosses)");
-        else if (stopAfterDeaths > 0 && deaths >= stopAfterDeaths) stopBot("death limit reached (" + stopAfterDeaths + ")");
-        else if (maxConsecutiveDeaths > 0 && consecutiveDeaths >= maxConsecutiveDeaths) {
-            stopBot(consecutiveDeaths + " consecutive deaths (safety pause)");
-        }
-    }
-
-    private void stopBot(String why) {
-        if (!enabled) return;
-        enabled = false;
-        dungeonMode = false;
-        release();
-        say("Stopping: " + why);
-        sendWebhook("**Stopped** - " + why);
-    }
-
-    /** POSTs one line to a Discord-compatible webhook on a background thread so the game never stalls. */
-    private void sendWebhook(final String text) {
-        if (webhookUrl == null || webhookUrl.isEmpty()) return;
-        final String target = webhookUrl;
-        new Thread(new Runnable() {
-            public void run() {
-                try {
-                    HttpURLConnection c = (HttpURLConnection) new URL(target).openConnection();
-                    c.setRequestMethod("POST");
-                    c.setDoOutput(true);
-                    c.setRequestProperty("Content-Type", "application/json");
-                    String json = "{\"content\":\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"}";
-                    java.io.OutputStream os = c.getOutputStream();
-                    os.write(json.getBytes("UTF-8"));
-                    os.close();
-                    c.getResponseCode();
-                    c.disconnect();
-                } catch (Exception ignored) { }
-            }
-        }).start();
-    }
-
