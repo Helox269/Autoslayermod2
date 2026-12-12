@@ -6,6 +6,7 @@ import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
+import net.minecraft.entity.item.EntityFallingBlock;
 import net.minecraft.entity.monster.EntityBlaze;
 import net.minecraft.entity.monster.EntityEnderman;
 import net.minecraft.entity.monster.EntityMob;
@@ -300,6 +301,7 @@ public class AutoSlayerMod {
         activeBeacon = null;
         questGuiTicks = 0;
         world = mc.theWorld;
+        if (enabled) snapshotExistingBeacons();
         release();
         say(enabled ? "ON" : "OFF");
     }
@@ -480,9 +482,11 @@ public class AutoSlayerMod {
             return;
         }
 
-        // Priority: pick up the Yang Glyph / beacon thrown by the boss before it explodes
-        if (pickBeacons && bossMode && !minibossMode && boss != null) {
-            BlockPos beacon = findBossBeacon(boss);
+        // Priority: pick up the Yang Glyph / beacon thrown by the boss before it explodes.
+        // Runs during any real boss fight OR anytime Enderman slayer (type == 3) is active,
+        // so it still catches beacons even if the server's boss nametag format didn't trigger bossMode.
+        if (pickBeacons && !dungeonMode && ((bossMode && !minibossMode) || type == 3)) {
+            BlockPos beacon = findBossBeacon(boss != null ? boss : mc.thePlayer);
             if (beacon != null) {
                 goToBeacon(beacon);
                 return;
@@ -1128,18 +1132,25 @@ public class AutoSlayerMod {
         return hand != null && hand.getItem() == beaconItem;
     }
 
-    /** True if the active beacon still exists as either a beacon block or a beacon ArmorStand. */
+    /** True if an entity is a falling beacon block. */
+    private boolean isBeaconFalling(Entity en) {
+        if (!(en instanceof EntityFallingBlock) || en.isDead) return false;
+        EntityFallingBlock fb = (EntityFallingBlock) en;
+        return fb.getBlock() != null && fb.getBlock().getBlock() == Blocks.beacon;
+    }
+
+    /** True if the active beacon still exists as a beacon block, beacon ArmorStand, or falling beacon. */
     private boolean isBeaconStillPresent(BlockPos pos) {
         if (mc.theWorld.getBlockState(pos).getBlock() == Blocks.beacon) return true;
         double bx = pos.getX() + 0.5, by = pos.getY() + 0.5, bz = pos.getZ() + 0.5;
         for (Entity en : mc.theWorld.loadedEntityList) {
-            if (isBeaconStand(en) && en.getDistance(bx, by, bz) <= 2.5) return true;
+            if ((isBeaconStand(en) || isBeaconFalling(en)) && en.getDistance(bx, by, bz) <= 3.0) return true;
         }
         return false;
     }
 
-    /** Finds a newly placed beacon block or beacon ArmorStand (Yang Glyph) thrown by the boss near the fight. */
-    private BlockPos findBossBeacon(EntityLivingBase boss) {
+    /** Finds a newly placed beacon block, beacon ArmorStand, or falling beacon (Yang Glyph) near the fight. */
+    private BlockPos findBossBeacon(EntityLivingBase anchor) {
         if (activeBeacon != null) {
             if (!isBeaconStillPresent(activeBeacon)) {
                 say("Beacon picked up!");
@@ -1156,7 +1167,7 @@ public class AutoSlayerMod {
             }
         }
         BlockPos best = null;
-        double bestDist = 30.0;
+        double bestDist = 32.0;
         // 1. Fast check: TileEntities
         for (TileEntity te : mc.theWorld.loadedTileEntityList) {
             if (!(te instanceof TileEntityBeacon)) continue;
@@ -1164,20 +1175,19 @@ public class AutoSlayerMod {
             if (pos == null || ignoredBeacons.contains(pos)) continue;
             if (mc.theWorld.getBlockState(pos).getBlock() != Blocks.beacon) continue;
             double bx = pos.getX() + 0.5, by = pos.getY() + 0.5, bz = pos.getZ() + 0.5;
-            double bossDist = boss.getDistance(bx, by, bz);
+            double anchorDist = anchor.getDistance(bx, by, bz);
             double playerDist = mc.thePlayer.getDistance(bx, by, bz);
-            if (bossDist > 30.0 && playerDist > 30.0) continue;
+            if (anchorDist > 32.0 && playerDist > 32.0) continue;
             if (playerDist < bestDist) {
                 bestDist = playerDist;
                 best = pos;
             }
         }
-        // 2. Fast check: Beacon ArmorStands (used by some servers for Yang Glyph; wait until it lands)
+        // 2. Fast check: Beacon ArmorStands or FallingBlocks (Yang Glyph entities)
         if (best == null) {
             for (Entity en : mc.theWorld.loadedEntityList) {
-                if (!isBeaconStand(en)) continue;
-                if (Math.hypot(en.motionX, en.motionZ) > 0.08 || Math.abs(en.motionY) > 0.08) continue;
-                if (Math.abs(en.posY - boss.posY) > 6.0) continue;
+                if (!isBeaconStand(en) && !isBeaconFalling(en)) continue;
+                if (Math.abs(en.posY - mc.thePlayer.posY) > 10.0) continue;
                 BlockPos pos = new BlockPos(Math.floor(en.posX), Math.floor(en.posY), Math.floor(en.posZ));
                 if (ignoredBeacons.contains(pos)) continue;
                 double playerDist = mc.thePlayer.getDistanceToEntity(en);
@@ -1187,14 +1197,14 @@ public class AutoSlayerMod {
                 }
             }
         }
-        // 3. Reliable block scan every 4 ticks around the boss (catches packet-placed beacons with no TileEntity)
-        if (best == null && tickCounter - beaconScanTick >= 4) {
+        // 3. Reliable block scan every 2 ticks around the player (catches packet-placed beacons with no TileEntity)
+        if (best == null && tickCounter - beaconScanTick >= 2) {
             beaconScanTick = tickCounter;
-            int cx = (int) Math.floor(boss.posX);
-            int cy = (int) Math.floor(boss.posY);
-            int cz = (int) Math.floor(boss.posZ);
+            int cx = (int) Math.floor(mc.thePlayer.posX);
+            int cy = (int) Math.floor(mc.thePlayer.posY);
+            int cz = (int) Math.floor(mc.thePlayer.posZ);
             for (int x = cx - 24; x <= cx + 24; x++) {
-                for (int y = cy - 6; y <= cy + 6; y++) {
+                for (int y = cy - 8; y <= cy + 8; y++) {
                     for (int z = cz - 24; z <= cz + 24; z++) {
                         BlockPos pos = new BlockPos(x, y, z);
                         if (mc.theWorld.getBlockState(pos).getBlock() != Blocks.beacon) continue;
@@ -1213,7 +1223,7 @@ public class AutoSlayerMod {
             beaconTicks = 0;
             beaconStuckTicks = 0;
             aotvAimed = false;
-            say("Beacon detected! Going to pick it up");
+            say("Beacon detected at " + best.getX() + "," + best.getY() + "," + best.getZ() + "! Going to pick it up");
         }
         return activeBeacon;
     }
