@@ -1,3 +1,142 @@
+
+    /** Runs away from the nearest enemy, but never toward an edge. */
+    private void retreat() {
+        release();
+        EntityLivingBase threat = bossMode ? (cachedBoss != null ? cachedBoss : cachedMiniboss) : null;
+        if (threat == null) threat = nearestMob(mc.thePlayer, 12.0);
+        if (threat == null) return;
+        double rx = threat.posX - mc.thePlayer.posX;
+        double rz = threat.posZ - mc.thePlayer.posZ;
+        float away = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
+        float[] turns = {0F, 40F, -40F, 80F, -80F, 130F, -130F}; // straight away first, then around walls and edges
+        for (float turn : turns) {
+            float yaw = away + turn;
+            if (groundAhead(yaw, 1.2, 4)) {
+                mc.thePlayer.rotationYaw = yaw;
+                press(mc.gameSettings.keyBindForward, true);
+                press(mc.gameSettings.keyBindSprint, true);
+                if (!mc.thePlayer.isSprinting() && !mc.thePlayer.isCollidedHorizontally) {
+                    mc.thePlayer.setSprinting(true);
+                }
+                press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
+                return;
+            }
+        }
+    }
+
+    /** True if there is a solid block within `depth` blocks below the spot `dist` blocks ahead (no void). */
+    private boolean groundAhead(double yaw, double dist, int depth) {
+        double rad = Math.toRadians(yaw);
+        double x = mc.thePlayer.posX - Math.sin(rad) * dist;
+        double z = mc.thePlayer.posZ + Math.cos(rad) * dist;
+        int by = (int) Math.floor(mc.thePlayer.posY);
+        for (int i = 0; i <= depth; i++) {
+            BlockPos p = new BlockPos(x, by - i, z);
+            if (mc.theWorld.isAirBlock(p)) continue;
+            Block b = mc.theWorld.getBlockState(p).getBlock();
+            if (b == Blocks.lava || b == Blocks.flowing_lava || b == Blocks.fire || b == Blocks.cactus) return false;
+            if (dungeonMode && i == 0 && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < 0.65F) {
+                if (b == Blocks.stone_pressure_plate || b == Blocks.wooden_pressure_plate
+                        || b == Blocks.heavy_weighted_pressure_plate || b == Blocks.light_weighted_pressure_plate) {
+                    return false; // avoid obvious dungeon floor trap plates when low HP
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+
+    /** True if a 2-block-tall solid wall blocks walking straight ahead (not a 1-block step-up). */
+    private boolean isWallAhead(double yaw, double dist) {
+        double rad = Math.toRadians(yaw);
+        double x = mc.thePlayer.posX - Math.sin(rad) * dist;
+        double z = mc.thePlayer.posZ + Math.cos(rad) * dist;
+        int by = (int) Math.floor(mc.thePlayer.posY);
+        BlockPos feet = new BlockPos(x, by, z);
+        BlockPos head = new BlockPos(x, by + 1, z);
+        return !mc.theWorld.isAirBlock(feet) && !mc.theWorld.isAirBlock(head);
+    }
+
+    /** Looks left/right for a clear, non-void direction around a wall so we do not blindly walk into it. */
+    private float findClearYaw(float baseYaw) {
+        float[] offsets = {35F, -35F, 65F, -65F, 95F, -95F};
+        for (float off : offsets) {
+            float cand = baseYaw + off;
+            if (!isWallAhead(cand, 1.2) && groundAhead(cand, 1.2, 4)) return cand;
+        }
+        return Float.NaN;
+    }
+
+    /** Startup hotbar check: warns once in chat if key combat/healing/travel items are missing. */
+    private void checkEquipment() {
+        if (mc.thePlayer == null) return;
+        List<String> missing = new ArrayList<String>();
+        if (findSword() < 0) missing.add("weapon");
+        if (findSlot(healItem) < 0 && findSlot(healPotion) < 0) missing.add(healItem);
+        if (aotvItem != null && !aotvItem.isEmpty() && findSlot(aotvItem) < 0) missing.add(aotvItem);
+        if (!missing.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < missing.size(); i++) sb.append(i > 0 ? ", " : "").append(missing.get(i));
+            say("Equipment warning - missing in hotbar: " + sb);
+        } else {
+            say("Equipment check OK (weapon, heal, travel ready)");
+        }
+    }
+
+    private void heal() {
+        healDelay = healDelayTicks; // about 7 seconds; match your wand's heal duration
+        if (useItem(healItem)) return;
+        if (useItem(healPotion)) { potionDelay = 60; return; }   // backup: splash/potion of healing
+        say("No healing item in hotbar"); healDelay = 200;
+        if (tickCounter - lastNoHealAlertTick > 600) {
+            lastNoHealAlertTick = tickCounter;
+            sendWebhook("**Warning** - No healing item or backup potion found in hotbar!");
+        }
+    }
+
+    // ---- Session limits, notifications, loot & weapon upkeep ----
+
+    /** Stops the bot when a configured kill/death target is hit (0 = no limit). */
+    private void checkStop() {
+        if (stopAfterKills > 0 && bossKills >= stopAfterKills) stopBot("kill target reached (" + stopAfterKills + " bosses)");
+        else if (stopAfterDeaths > 0 && deaths >= stopAfterDeaths) stopBot("death limit reached (" + stopAfterDeaths + ")");
+        else if (maxConsecutiveDeaths > 0 && consecutiveDeaths >= maxConsecutiveDeaths) {
+            stopBot(consecutiveDeaths + " consecutive deaths (safety pause)");
+        }
+    }
+
+    private void stopBot(String why) {
+        if (!enabled) return;
+        enabled = false;
+        dungeonMode = false;
+        release();
+        say("Stopping: " + why);
+        sendWebhook("**Stopped** - " + why);
+    }
+
+    /** POSTs one line to a Discord-compatible webhook on a background thread so the game never stalls. */
+    private void sendWebhook(final String text) {
+        if (webhookUrl == null || webhookUrl.isEmpty()) return;
+        final String target = webhookUrl;
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(target).openConnection();
+                    c.setRequestMethod("POST");
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json");
+                    String json = "{\"content\":\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"}";
+                    java.io.OutputStream os = c.getOutputStream();
+                    os.write(json.getBytes("UTF-8"));
+                    os.close();
+                    c.getResponseCode();
+                    c.disconnect();
+                } catch (Exception ignored) { }
+            }
+        }).start();
+    }
+
     private String[] ignoreLootParts = new String[0];
     private String ignoreLootSource = null;
 
@@ -31,25 +170,7 @@
         return best;
     }
 
-    /** If the held sword is about to break, swap in a fresh sword from the main inventory. */
-    private void trySwapBackupSword() {
-        if (swapSwordDelay > 0) return;
-        ItemStack held = mc.thePlayer.getHeldItem();
-        if (held == null || !(held.getItem() instanceof ItemSword) || !held.isItemStackDamageable()) return;
-        if (held.getItemDamage() < held.getMaxDamage() - 2) return;
-        for (int i = 9; i < 36; i++) {
-            ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
-            if (s == null || !(s.getItem() instanceof ItemSword)) continue;
-            String n = StringUtils.stripControlCodes(s.getDisplayName()).toLowerCase();
-            if (containsIgnoreCase(n, healItem) || containsIgnoreCase(n, fireWand) || containsIgnoreCase(n, orbItem)
-                    || containsIgnoreCase(n, aotvItem) || containsIgnoreCase(n, iceWand)) continue;
-            // clickType 2 = swap with the given hotbar slot
-            mc.playerController.windowClick(0, i, mc.thePlayer.inventory.currentItem, 2, mc.thePlayer);
-            swapSwordDelay = 20;
-            say("Swapped to a backup sword (old one nearly broke)");
-            return;
-        }
-    }
+
 
     /** Right-clicks the hotbar item whose name contains the given text. */
     private boolean useItem(String part) {
@@ -72,6 +193,8 @@
             pendingRestoreTicks = 2;
         }
         String usedName = StringUtils.stripControlCodes(stack.getDisplayName());
+        lastUsedItem = usedName.toLowerCase();
+        lastUsedTick = tickCounter;
         if (debugItems && !usedName.toLowerCase().contains(aotvItem.toLowerCase())) { // AOTV fires every half second: no chat spam
             say("Used " + usedName + (mana >= 0 ? " (mana " + mana + ")" : ""));
         }
@@ -589,9 +712,9 @@
     // ---- Settings: edit .minecraft/config/autoslayer/settings.properties (restart the game after) ----
 
     private static String opt(Properties pr, String key, String def) {
+        if (!pr.containsKey(key)) { pr.setProperty(key, def); return def; }
         String v = pr.getProperty(key);
-        if (v == null || v.trim().isEmpty()) { pr.setProperty(key, def); return def; }
-        return v.trim();
+        return v == null ? "" : v.trim();
     }
 
     private static int optInt(Properties pr, String key, int def) {
@@ -649,261 +772,98 @@
             weaponItem = opt(pr, "weaponItem", weaponItem);
             ignoreLoot = opt(pr, "ignoreLoot", ignoreLoot);
             maxConsecutiveDeaths = optInt(pr, "maxConsecutiveDeaths", maxConsecutiveDeaths);
-            questTier = Math.max(1, Math.min(5, optInt(pr, "questTier", questTier)));
-            autoSell = Boolean.parseBoolean(opt(pr, "autoSell", String.valueOf(autoSell)));
-            sellCommand = opt(pr, "sellCommand", sellCommand);
-            sellFreeSlots = Math.max(0, optInt(pr, "sellFreeSlots", sellFreeSlots));
-            sellProtect = opt(pr, "sellProtect", sellProtect);
-            syncTypeFromScoreboard = Boolean.parseBoolean(opt(pr, "syncTypeFromScoreboard", String.valueOf(syncTypeFromScoreboard)));
+            safetyPauseOnChat = Boolean.parseBoolean(opt(pr, "safetyPauseOnChat", String.valueOf(safetyPauseOnChat)));
             f.getParentFile().mkdirs();
             FileOutputStream out = null;
             try {
                 out = new FileOutputStream(f);
-                pr.store(out, "AutoSlayer settings. minibossNames=comma-separated name parts. New keys: healDelayTicks, healPotion, stopAfterKills/Deaths/Minutes (0=off), webhookUrl, deathScreenshot, questTier, autoSell, sellCommand, sellFreeSlots, sellProtect. Restart after editing.");
+                pr.store(out, "AutoSlayer settings. minibossNames=comma-separated name parts. New keys: healDelayTicks, healPotion, stopAfterKills/Deaths/Minutes (0=off), webhookUrl, deathScreenshot. Restart after editing.");
             } finally {
                 if (out != null) try { out.close(); } catch (Exception ignored2) { }
             }
         } catch (Exception ignored) { }
     }
 
-    // ---- v22: auto sell ----
-
-    /** True when the inventory is (almost) full and a sell is allowed right now. */
-    private boolean sellDue() {
-        if (!autoSell || sellGuiTicks > 0 || mc.currentScreen != null || System.currentTimeMillis() < sellRetryAt) return false;
-        int free = 0;
-        for (int i = 0; i < 36; i++) if (mc.thePlayer.inventory.getStackInSlot(i) == null) free++;
-        return free <= sellFreeSlots;
-    }
-
-    private void startSell() {
-        sellCount = 0;
-        sellOpened = false;
-        sellTries.clear();
-        lastSellSlot = -1;
-        sellGuiTicks = 100;                       // 5 seconds for the menu to open
-        sellClickDelay = 6;
-        sellRetryAt = System.currentTimeMillis() + 30000;
-        say("Inventory full: opening the sell menu (" + sellCommand + ")");
-        if (sellCommand.toLowerCase().startsWith("use:")) useItem(sellCommand.substring(4).trim());
-        else mc.thePlayer.sendChatMessage(sellCommand);
-    }
-
-    /** The menu never opened: wrong command, or no Booster Cookie. Two misses in a row switch auto sell off. */
-    private void endSellWaiting() {
-        sellGuiTicks = 0;
-        if (sellOpened) return;
-        if (++sellFails >= 2) {
-            autoSell = false;
-            say("Auto sell OFF: the sell menu never opened (Booster Cookie active? check sellCommand in settings.properties)");
-        } else {
-            say("The sell menu did not open, will try again later");
-        }
-        sellRetryAt = System.currentTimeMillis() + 60000;
-    }
-
-    /** Clicks every unprotected stack of the main inventory (never the hotbar or armor) in the open sell menu. */
-    private void handleSellGui() {
-        release();
-        if (!sellOpened) { sellOpened = true; sellGuiTicks = 400; sellClickDelay = 6; }
-        if (--sellGuiTicks <= 0) { finishSell(); return; }
-        Container c = ((GuiChest) mc.currentScreen).inventorySlots;
-        if (mc.thePlayer.inventory.getItemStack() != null) {   // an item is stuck on the cursor: this menu is not a shop
-            if (lastSellSlot >= 0) mc.playerController.windowClick(c.windowId, lastSellSlot, 0, 0, mc.thePlayer);
-            autoSell = false;
-            sellGuiTicks = 0;
-            closeChestGui();
-            say("Auto sell OFF: this menu picks items up instead of selling them (wrong sellCommand?)");
-            return;
-        }
-        if (sellClickDelay > 0) { sellClickDelay--; return; }
-        for (Slot sl : c.inventorySlots) {
-            if (sl.inventory != mc.thePlayer.inventory || !sl.getHasStack()) continue;
-            int idx = sl.getSlotIndex();
-            if (idx < 9 || idx > 35) continue;                  // hotbar and armor are never sold
-            Integer tried = sellTries.get(sl.slotNumber);
-            if (tried != null && tried >= 2) continue;          // the shop refuses this item
-            if (isProtectedFromSale(sl.getStack())) continue;
-            sellTries.put(sl.slotNumber, tried == null ? 1 : tried + 1);
-            lastSellSlot = sl.slotNumber;
-            mc.playerController.windowClick(c.windowId, sl.slotNumber, 0, 0, mc.thePlayer);
-            sellCount++;
-            sellClickDelay = 2;
-            return;
-        }
-        finishSell();
-    }
-
-    private void finishSell() {
-        sellGuiTicks = 0;
-        closeChestGui();
-        sellTotal += sellCount;
-        sellFails = 0;
-        say("Auto sell: clicked " + sellCount + " stacks (total " + sellTotal + ")");
-        sellRetryAt = System.currentTimeMillis() + (sellCount > 0 ? 20000 : 300000);   // nothing sellable: look again in 5 minutes
-        sendWebhook("**Auto sell** - " + sellCount + " stacks");
-    }
-
-    private boolean isProtectedFromSale(ItemStack s) {
-        String n = StringUtils.stripControlCodes(s.getDisplayName()).toLowerCase();
-        if (containsIgnoreCase(n, healItem) || containsIgnoreCase(n, fireWand) || containsIgnoreCase(n, orbItem)
-                || containsIgnoreCase(n, aotvItem) || containsIgnoreCase(n, iceWand) || containsIgnoreCase(n, healPotion)
-                || containsIgnoreCase(n, weaponItem)) return true;
-        if (!sellProtect.equals(sellProtectSource)) {
-            sellProtectSource = sellProtect;
-            String[] raw = sellProtect.split(",");
-            for (int i = 0; i < raw.length; i++) raw[i] = raw[i].trim().toLowerCase();
-            sellProtectParts = raw;
-        }
-        for (String part : sellProtectParts) {
-            if (!part.isEmpty() && n.contains(part)) return true;
-        }
-        return false;
-    }
-
-    // ---- v22: scoreboard (quest sync) and the dump key ----
-
-    /** Scoreboard text from the top line to the bottom line (first entry is the title). */
-    private List<String> scoreboardLines() {
-        List<String> out = new ArrayList<String>();
-        if (mc.theWorld == null) return out;
-        Scoreboard sb = mc.theWorld.getScoreboard();
-        if (sb == null) return out;
-        ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
-        if (obj == null) return out;
-        out.add(StringUtils.stripControlCodes(obj.getDisplayName()));
-        List<Score> list = new ArrayList<Score>(sb.getSortedScores(obj));
-        for (int i = list.size() - 1; i >= 0; i--) {   // the list is sorted bottom line first
-            String pn = list.get(i).getPlayerName();
-            if (pn == null || pn.startsWith("#")) continue;
-            ScorePlayerTeam team = sb.getPlayersTeam(pn);
-            out.add(StringUtils.stripControlCodes(ScorePlayerTeam.formatPlayerName(team, pn)));
-        }
-        return out;
-    }
-
-    /**
-     * Reads the "Slayer Quest" block of the scoreboard: tells whether a quest is running, its tier and its boss.
-     * "No quest line" only counts after the board has shown one at least once, so a server whose board never
-     * shows quests can never make the bot buy quests in a loop.
-     */
-    private void syncQuestFromScoreboard() {
-        List<String> lines = scoreboardLines();
-        int at = -1;
-        for (int i = 0; i < lines.size(); i++) {
-            if (lines.get(i).toLowerCase().contains("slayer quest")) { at = i; break; }
-        }
-        if (at < 0) {
-            if (questSeenOnBoard && questActive && !questRequested) {
-                questActive = false;
-                say("The scoreboard shows no slayer quest: taking a new one");
-            }
-            return;
-        }
-        questSeenOnBoard = true;
-        boolean slain = false;
-        for (int j = at + 1; j < lines.size() && j <= at + 3; j++) {
-            String low = lines.get(j).toLowerCase();
-            if (low.contains("boss slain")) slain = true;
-            for (int b = 0; b < BOSS_NAMES.length; b++) {
-                if (!low.contains(BOSS_NAMES[b].toLowerCase())) continue;
-                int t = romanTier(lines.get(j));
-                if (t > 0) questTier = t;
-                if (b != type && syncTypeFromScoreboard) {
-                    type = b;
-                    bossMode = false;
-                    cachedBoss = null;
-                    cachedMiniboss = null;
-                    activeBeacon = null;
-                    release();
-                    say("Scoreboard quest is " + BOSS_NAMES[b] + ": slayer type switched to " + NAMES[b]);
-                }
-                break;
-            }
-        }
-        if (slain) {          // boss is dead but the quest is not claimed yet: go and claim / take the next one
-            if (questActive && !questRequested) questActive = false;
-        } else if (!questActive) {
-            questActive = true;
-            questRequested = false;
-            questAttempts = 0;
-        }
-    }
-
-    /** G key: writes everything the bot reads from the game (names, items, scoreboard, menu, chat) to dump.txt. */
+    /** Press G: writes scoreboard, action bar, recent chat, and nearby named entities to config/autoslayer/dump.txt. */
     private void dumpWorld() {
-        if (mc.thePlayer == null || mc.theWorld == null) return;
-        StringBuilder sb = new StringBuilder();
-        sb.append("AutoSlayer dump ").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date())).append("\n");
-        sb.append("player=").append(mc.thePlayer.getName()).append(" pos=").append(Math.round(mc.thePlayer.posX)).append(",")
-                .append(Math.round(mc.thePlayer.posY)).append(",").append(Math.round(mc.thePlayer.posZ)).append("\n");
-        sb.append("slayerType=").append(NAMES[type]).append(" questTier=").append(questTier).append(" questActive=").append(questActive)
-                .append(" seenOnBoard=").append(questSeenOnBoard).append(" mana=").append(mana).append("/").append(maxMana).append("\n");
-        sb.append("actionBar=").append(lastActionBar).append("\n");
-        sb.append("\n== SCOREBOARD ==\n");
-        for (String l : scoreboardLines()) sb.append(l).append("\n");
-        sb.append("\n== ARMOR ==\n");
-        for (ItemStack a : mc.thePlayer.inventory.armorInventory) {
-            if (a == null) continue;
-            sb.append(StringUtils.stripControlCodes(a.getDisplayName())).append("\n");
-            List<String> tip = a.getTooltip(mc.thePlayer, false);
-            if (tip != null) for (String t : tip) sb.append("    ").append(StringUtils.stripControlCodes(t)).append("\n");
-        }
-        sb.append("\n== HOTBAR (name + description) ==\n");
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = mc.thePlayer.inventory.getStackInSlot(i);
-            if (st == null) continue;
-            sb.append("slot ").append(i).append(": ").append(StringUtils.stripControlCodes(st.getDisplayName())).append(" x").append(st.stackSize).append("\n");
-            List<String> tip = st.getTooltip(mc.thePlayer, false);
-            if (tip != null) for (String t : tip) sb.append("    ").append(StringUtils.stripControlCodes(t)).append("\n");
-        }
-        sb.append("\n== INVENTORY ==\n");
-        int free = 0;
-        for (int i = 9; i < 36; i++) {
-            ItemStack st = mc.thePlayer.inventory.getStackInSlot(i);
-            if (st == null) { free++; continue; }
-            sb.append("slot ").append(i).append(": ").append(StringUtils.stripControlCodes(st.getDisplayName())).append(" x").append(st.stackSize).append("\n");
-        }
-        sb.append("free main slots: ").append(free).append("\n");
-        if (mc.currentScreen instanceof GuiChest) {
-            sb.append("\n== OPEN MENU ==\n");
-            for (Slot sl : ((GuiChest) mc.currentScreen).inventorySlots.inventorySlots) {
-                if (sl.inventory == mc.thePlayer.inventory || !sl.getHasStack()) continue;
-                sb.append("menu slot ").append(sl.slotNumber).append(": ").append(StringUtils.stripControlCodes(sl.getStack().getDisplayName())).append("\n");
-            }
-        } else if (mc.currentScreen != null) {
-            sb.append("\n== OPEN SCREEN == ").append(mc.currentScreen.getClass().getSimpleName()).append("\n");
-        }
-        sb.append("\n== ENTITIES within 20 blocks ==\n");
-        int n = 0;
-        for (Entity en : mc.theWorld.loadedEntityList) {
-            if (en == mc.thePlayer || n >= 250) continue;
-            double d = mc.thePlayer.getDistanceToEntity(en);
-            if (d > 20.0) continue;
-            n++;
-            sb.append(en.getClass().getSimpleName()).append(" id=").append(en.getEntityId()).append(" dist=").append(Math.round(d * 10.0) / 10.0)
-                    .append(" dy=").append(Math.round((en.posY - mc.thePlayer.posY) * 10.0) / 10.0);
-            if (en instanceof EntityLivingBase && !(en instanceof EntityArmorStand)) {
-                sb.append(" hp=").append(Math.round(((EntityLivingBase) en).getHealth())).append("/").append(Math.round(((EntityLivingBase) en).getMaxHealth()));
-            }
-            if (en.hasCustomName() || en instanceof EntityArmorStand) {
-                sb.append(" name=\"").append(StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText())).append("\"");
-            }
-            sb.append("\n");
-        }
-        sb.append("\n== LAST CHAT LINES ==\n");
-        for (String l : chatLog) sb.append(l).append("\n");
-        FileWriter w = null;
         try {
             File f = new File(mc.mcDataDir, "config/autoslayer/dump.txt");
             f.getParentFile().mkdirs();
-            w = new FileWriter(f, false);
-            w.write(sb.toString());
-            say("Dump saved: .minecraft/config/autoslayer/dump.txt (send this file to get the bot tuned for the server)");
+            FileWriter w = null;
+            try {
+                w = new FileWriter(f, false);
+                w.write("=== AutoSlayer Dump ===\n");
+                w.write("ActionBar: " + lastActionBar + "\n\n--- Scoreboard ---\n");
+                if (mc.theWorld != null && mc.theWorld.getScoreboard() != null) {
+                    Scoreboard sb = mc.theWorld.getScoreboard();
+                    ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
+                    if (obj != null) {
+                        for (Score sc : sb.getSortedScores(obj)) {
+                            ScorePlayerTeam team = sb.getPlayersTeam(sc.getPlayerName());
+                            w.write(StringUtils.stripControlCodes(ScorePlayerTeam.formatPlayerName(team, sc.getPlayerName())) + "\n");
+                        }
+                    }
+                }
+                w.write("\n--- Nearby Named Entities (24b) ---\n");
+                if (mc.theWorld != null && mc.thePlayer != null) {
+                    for (Entity en : mc.theWorld.loadedEntityList) {
+                        if (en.isDead || mc.thePlayer.getDistanceToEntity(en) > 24.0) continue;
+                        if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+                        String n = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+                        w.write(en.getClass().getSimpleName() + " [" + Math.round(mc.thePlayer.getDistanceToEntity(en)) + "b]: " + n + "\n");
+                    }
+                }
+                w.write("\n--- Recent Chat ---\n");
+                for (String c : chatLog) w.write(c + "\n");
+            } finally {
+                if (w != null) try { w.close(); } catch (Exception ignored2) { }
+            }
+            say("Dumped game text to config/autoslayer/dump.txt");
         } catch (Exception ex) {
-            say("Dump failed: " + ex);
-        } finally {
-            if (w != null) try { w.close(); } catch (Exception ignored) { }
+            say("Dump failed: " + ex.getMessage());
+        }
+    }
+
+    /** In-game client command: /as stats  OR  /as set <key> <value> */
+    private class AutoSlayerCommand extends CommandBase {
+        public String getCommandName() { return "as"; }
+        public String getCommandUsage(ICommandSender sender) { return "/as <stats|set> [key] [value]"; }
+        public int getRequiredPermissionLevel() { return 0; }
+        public boolean canCommandSenderUseCommand(ICommandSender sender) { return true; }
+
+        public void processCommand(ICommandSender sender, String[] args) {
+            if (args.length == 0 || args[0].equalsIgnoreCase("stats")) {
+                showStrategy();
+                return;
+            }
+            if (args[0].equalsIgnoreCase("set") && args.length >= 2) {
+                String k = args[1].toLowerCase();
+                StringBuilder vb = new StringBuilder();
+                for (int i = 2; i < args.length; i++) vb.append(i > 2 ? " " : "").append(args[i]);
+                String v = vb.toString();
+                if (k.equals("healbelow")) healBelow = Float.parseFloat(v);
+                else if (k.equals("autoquest")) autoQuest = Boolean.parseBoolean(v);
+                else if (k.equals("questcommand")) questCommand = v;
+                else if (k.equals("questtier")) questTier = Integer.parseInt(v);
+                else if (k.equals("debugitems")) debugItems = Boolean.parseBoolean(v);
+                else if (k.equals("pickbeacons")) pickBeacons = Boolean.parseBoolean(v);
+                else if (k.equals("safetypauseonchat")) safetyPauseOnChat = Boolean.parseBoolean(v);
+                else if (k.equals("weaponitem")) weaponItem = v;
+                else if (k.equals("healitem")) healItem = v;
+                else if (k.equals("ignoreloot")) ignoreLoot = v;
+                else if (k.equals("minibossnames")) minibossNames = v;
+                else if (k.equals("webhookurl")) webhookUrl = v;
+                else if (k.equals("stopafterkills")) stopAfterKills = Integer.parseInt(v);
+                else if (k.equals("stopafterdeaths")) stopAfterDeaths = Integer.parseInt(v);
+                else if (k.equals("stopafterminutes")) stopAfterMinutes = Integer.parseInt(v);
+                else if (k.equals("maxconsecutivedeaths")) maxConsecutiveDeaths = Integer.parseInt(v);
+                else if (k.equals("dungeonautostart")) dungeonAutoStart = Boolean.parseBoolean(v);
+                else if (k.equals("dungeonautofreechest")) dungeonAutoFreeChest = Boolean.parseBoolean(v);
+                else { say("Unknown key: " + args[1]); return; }
+                say("Set " + args[1] + " = " + v);
+                return;
+            }
+            say("Usage: /as stats  OR  /as set <key> <value>");
         }
     }
 
