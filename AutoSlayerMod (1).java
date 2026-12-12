@@ -36,6 +36,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Collection;
+import java.util.List;
 import java.util.Properties;
 
 @Mod(modid = "autoslayer", version = "1.0", clientSideOnly = true)
@@ -64,6 +65,13 @@ public class AutoSlayerMod {
     private static final String JOIN_COMMAND = "/joindungeon %s"; // %s = floor name
     private static final String DUNGEON_TEXT = "The Catacombs";   // shown on the scoreboard inside a dungeon
     private static final String RUN_END_TEXT = "Team Score";      // chat line when a run ends
+    // Item abilities are found by reading the item's description (lore)
+    private static final String RIGHT_CLICK_TEXT = "RIGHT CLICK";  // sword ability marker
+    private static final String SNEAK_TEXT = "SNEAK";              // armor ability marker
+    private static final int SWORD_ABILITY_COOLDOWN = 60;          // ticks between sword abilities (60 = 3 seconds)
+    private static final double SWORD_ABILITY_RANGE = 8.0;         // use it when the target is this close
+    private static final int SNEAK_COOLDOWN = 100;                 // ticks between sneak abilities (100 = 5 seconds)
+    private static final int SNEAK_TICKS = 6;                      // how long to hold sneak
     private static final float LOW_HP_STOP = 0.2F;               // stop fighting below 20% health until it recovers
     private static final int HUD_X = 4, HUD_Y = 4;                // where the status text is drawn
     private static final float HEAL_BELOW = 0.6F;                 // heal under 60% health
@@ -94,6 +102,7 @@ public class AutoSlayerMod {
     private long tickCounter, fightStart;
     private float minFrac = 1F;
     private int bossKills, deaths;
+    private int swordDelay, sneakDelay, sneakTicks;
     private int floorIdx, dungeonDelay;
 
     @Mod.EventHandler
@@ -165,6 +174,12 @@ public class AutoSlayerMod {
         if (ignoreTicks > 0) ignoreTicks--;
         if (aotvDelay > 0) aotvDelay--;
         tickCounter++;
+        if (swordDelay > 0) swordDelay--;
+        if (sneakDelay > 0) sneakDelay--;
+        if (sneakTicks > 0) {
+            press(mc.gameSettings.keyBindSneak, true);
+            if (--sneakTicks == 0) press(mc.gameSettings.keyBindSneak, false);
+        }
         if (inFight) minFrac = Math.min(minFrac, mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth());
         if (dungeonMode && handleDungeon()) return;
 
@@ -408,6 +423,18 @@ public class AutoSlayerMod {
             aotvAimed = false;
         }
 
+        // Sword right-click ability (skipped if the description mentions a teleport)
+        if (slot >= 0 && swordDelay == 0 && reach <= SWORD_ABILITY_RANGE
+                && hasAbility(mc.thePlayer.inventory.getStackInSlot(slot), RIGHT_CLICK_TEXT)) {
+            swordDelay = SWORD_ABILITY_COOLDOWN;
+            useSlot(slot);
+        }
+        // Armor sneak ability: hold sneak for a moment
+        if (sneakDelay == 0 && sneakTicks == 0 && reach <= SWORD_ABILITY_RANGE && hasSneakArmor()) {
+            sneakDelay = SNEAK_COOLDOWN;
+            sneakTicks = SNEAK_TICKS;
+        }
+
         // Fire Veil Wand when the target is close, Mana Flux orb on its own timer
         if (wandDelay == 0 && mc.thePlayer.getDistanceToEntity(t) <= 5.0) {
             wandDelay = WAND_COOLDOWN;
@@ -427,7 +454,10 @@ public class AutoSlayerMod {
     /** Right-clicks the hotbar item whose name contains the given text. */
     private boolean useItem(String part) {
         int slot = findSlot(part);
-        if (slot < 0) return false;
+        return slot >= 0 && useSlot(slot);
+    }
+
+    private boolean useSlot(int slot) {
         int previous = mc.thePlayer.inventory.currentItem;
         mc.thePlayer.inventory.currentItem = slot;
         // sendUseItem syncs the held slot to the server before using it
@@ -453,6 +483,26 @@ public class AutoSlayerMod {
         return !name.contains(HEAL_ITEM) && !name.contains(FIRE_WAND) && !name.contains(ORB) && !name.contains(AOTV);
     }
 
+    /** True if the item's description has the marker (like RIGHT CLICK) and no teleport. */
+    private boolean hasAbility(ItemStack s, String marker) {
+        if (s == null) return false;
+        List<String> lines = s.getTooltip(mc.thePlayer, false);
+        boolean found = false;
+        for (String l : lines) {
+            String t = StringUtils.stripControlCodes(l).toUpperCase();
+            if (t.contains("TELEPORT")) return false;
+            if (t.contains(marker)) found = true;
+        }
+        return found;
+    }
+
+    private boolean hasSneakArmor() {
+        for (ItemStack piece : mc.thePlayer.inventory.armorInventory) {
+            if (hasAbility(piece, SNEAK_TEXT)) return true;
+        }
+        return false;
+    }
+
     private int findSlot(String part) {
         for (int i = 0; i < 9; i++) {
             ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
@@ -474,6 +524,8 @@ public class AutoSlayerMod {
         press(mc.gameSettings.keyBindJump, false);
         press(mc.gameSettings.keyBindLeft, false);
         press(mc.gameSettings.keyBindRight, false);
+        press(mc.gameSettings.keyBindSneak, false);
+        sneakTicks = 0;
     }
 
     private void say(String msg) {
