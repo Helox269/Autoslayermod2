@@ -392,6 +392,12 @@ public class AutoSlayerMod {
             }
             bossMode = boss != null;
             minibossMode = mini;   // a real boss is never a mini-boss; a mini-boss gets its own learned strategy
+            if (!bossMode) {       // fight over: drop any dodge or panic left from it
+                escapeTicks = 0;
+                panicTicks = 0;
+                counterTicks = 0;
+                nextDodgeTick = 0;
+            }
             say(bossMode ? (mini ? "Mini-boss detected (separate memory; not the slayer boss)" : "Real slayer boss detected") : "Back to farming");
             if (bossMode) {
                 inFight = true;
@@ -575,6 +581,7 @@ public class AutoSlayerMod {
             double hd = Math.hypot(en.posX - tag.posX, en.posZ - tag.posZ);
             if (hd > maxHd) continue;
             if (petCache.contains(en.getEntityId()) || foreignCache.contains(en.getEntityId())) continue;
+            if (!strictBoss && en == ignored && ignoreTicks > 0) continue;
             if (strictBoss && miniCache.contains(en.getEntityId())) continue;
             // tie-break toward higher max health: the boss is always the beefier mob under its own tag
             double score = hd - Math.min(((EntityLivingBase) en).getMaxHealth(), 5000.0) * 0.0002;
@@ -584,11 +591,19 @@ public class AutoSlayerMod {
     }
 
     /** A mini-boss name tag carries one of the configured name parts (case-insensitive). */
+    private String[] miniParts = new String[0];
+    private String miniPartsSource = null;
+
     private boolean isMinibossTagged(String name) {
         if (minibossNames == null || minibossNames.isEmpty() || name == null) return false;
+        if (!minibossNames.equals(miniPartsSource)) { // rebuild only when the setting changes
+            miniPartsSource = minibossNames;
+            String[] raw = minibossNames.split(",");
+            for (int i = 0; i < raw.length; i++) raw[i] = raw[i].trim().toLowerCase();
+            miniParts = raw;
+        }
         String low = name.toLowerCase();
-        for (String part : minibossNames.split(",")) {
-            part = part.trim().toLowerCase();
+        for (String part : miniParts) {
             if (!part.isEmpty() && low.contains(part)) return true;
         }
         return false;
@@ -684,18 +699,19 @@ public class AutoSlayerMod {
             runFinished = true;
         }
         String up = PLAYER_CHAT.matcher(msg).find() ? "" : msg.toUpperCase(); // other players' chat never changes the quest state
-        if (up.contains("QUEST") && up.contains("STARTED")) {   // SLAYER QUEST STARTED: Revenant Horror IV
+        boolean slayerMsg = up.contains("SLAYER") || up.contains(BOSS_NAMES[type].toUpperCase());
+        if (slayerMsg && up.contains("QUEST") && up.contains("STARTED")) {   // SLAYER QUEST STARTED: Revenant Horror IV
             int t = romanTier(up);
             if (t > 0) questTier = t;
             questActive = true;
             questRequested = false;
             questAttempts = 0;
         }
-        if (up.contains("QUEST") && (up.contains("COMPLETED") || up.contains("COMPLETE"))) {
+        if (slayerMsg && up.contains("QUEST") && up.contains("COMPLETE")) {
             questActive = false;    // boss killed: quest is done, take the next one (same tier)
             questRequested = false;
         }
-        if (up.contains("QUEST") && up.contains("FAILED")) {
+        if (slayerMsg && up.contains("QUEST") && up.contains("FAILED")) {
             questActive = false;    // died to the boss: the quest failed, retake the SAME tier
             questRequested = false;
         }
@@ -1104,6 +1120,13 @@ public class AutoSlayerMod {
             press(mc.gameSettings.keyBindRight, false);
             press(mc.gameSettings.keyBindLeft, false);
         }
+        if (bossMode && minibossMode && stuckTicks > 100) {
+            ignored = t;           // an unreachable mini-boss: leave it alone for 10 seconds
+            ignoreTicks = 200;
+            cachedMiniboss = null;
+            inFight = false;       // not a real fight, so nothing is learned from it
+            stuckTicks = 0;
+        }
         if (!bossMode && stuckTicks > 35) {
             ignored = t;       // skip unreachable mob quickly so farming never stalls
             ignoreTicks = 120;
@@ -1486,7 +1509,8 @@ public class AutoSlayerMod {
     /** Runs away from the nearest enemy, but never toward an edge. */
     private void retreat() {
         release();
-        EntityLivingBase threat = nearestMob(mc.thePlayer, 12.0);
+        EntityLivingBase threat = bossMode ? (cachedBoss != null ? cachedBoss : cachedMiniboss) : null;
+        if (threat == null) threat = nearestMob(mc.thePlayer, 12.0);
         if (threat == null) return;
         double rx = threat.posX - mc.thePlayer.posX;
         double rz = threat.posZ - mc.thePlayer.posZ;
@@ -1534,7 +1558,10 @@ public class AutoSlayerMod {
         // sendUseItem syncs the held slot to the server before using it
         mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, stack);
         mc.thePlayer.inventory.currentItem = previous;
-        if (debugItems) say("Used " + StringUtils.stripControlCodes(stack.getDisplayName()) + (mana >= 0 ? " (mana " + mana + ")" : ""));
+        String usedName = StringUtils.stripControlCodes(stack.getDisplayName());
+        if (debugItems && !usedName.toLowerCase().contains(aotvItem.toLowerCase())) { // AOTV fires every half second: no chat spam
+            say("Used " + usedName + (mana >= 0 ? " (mana " + mana + ")" : ""));
+        }
         return true;
     }
 
@@ -1974,37 +2001,4 @@ public class AutoSlayerMod {
         if (kiteNoHeal) out.add("back off while the heal recharges");
         StringBuilder bad = new StringBuilder();
         for (int c = 0; c < CELLS; c++) if (cellPenalty[c] > 0) bad.append(bad.length() > 0 ? ", " : "").append(zoneName(c));
-        if (bad.length() > 0) out.add("avoid " + bad);
-        return out;
-    }
-
-    private boolean evictSign() {
-        String worst = null;
-        int ws = Integer.MAX_VALUE;
-        for (Map.Entry<String, int[]> en : sig.entrySet()) {
-            int[] v = en.getValue();
-            if (v[1] == 0 && v[0] < ws) { ws = v[0]; worst = en.getKey(); } // forget the least useful sign first
-        }
-        if (worst == null) return false;
-        sig.remove(worst);
-        return true;
-    }
-
-    private String sessionText() {
-        if (sessionStart == 0) return "";
-        long ms = System.currentTimeMillis() - sessionStart;
-        String out = " | session " + ms / 60000 + "m, " + sessionKills + " bosses, " + mobKills + " mobs ("
-                + Math.round(mobKills / Math.max(1.0, ms / 60000.0)) + "/min)";
-        double hours = ms / 3600000.0;
-        if (hours > 0.05 && sessionKills > 0) {
-            out += " (" + Math.round(sessionKills / hours) + "/h, avg " + sessionFightTicks / 20 / sessionKills + "s)";
-        }
-        return out;
-    }
-
-    /** Estimated time left on the boss, from how fast its health has been dropping. */
-    private String bossEta() {
-        long el = tickCounter - fightStart;
-        double dropped = 1.0 - lastBossFrac;
-        if (el < 100 || dropped < 0.03) return "";
-        return " | dead in ~" + Math.round(lastBossFrac / (dropped / el) / 20.0) + 
+        if (bad.length() > 
