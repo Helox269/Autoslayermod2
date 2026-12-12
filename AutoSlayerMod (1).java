@@ -12,6 +12,9 @@ import net.minecraft.entity.monster.EntityMob;
 import net.minecraft.entity.monster.EntitySpider;
 import net.minecraft.entity.monster.EntityZombie;
 import net.minecraft.entity.passive.EntityWolf;
+import net.minecraft.init.Blocks;
+import net.minecraft.tileentity.TileEntity;
+import net.minecraft.tileentity.TileEntityBeacon;
 import net.minecraft.inventory.Container;
 import net.minecraft.inventory.Slot;
 import net.minecraft.item.ItemStack;
@@ -216,7 +219,10 @@ public class AutoSlayerMod {
     private final double[] dmgHist = new double[60];             // damage taken in each of the last 3 seconds
     private final List<String> deathLog = new ArrayList<String>();
     // v2 extras
-    private boolean autoRespawn = true, showHud = true;
+    private boolean autoRespawn = true, showHud = true, pickBeacons = true;
+    private BlockPos activeBeacon;
+    private int beaconTicks, beaconStuckTicks;
+    private final java.util.Set<BlockPos> ignoredBeacons = new java.util.HashSet<BlockPos>();
     private int errorStreak, sessionKills;
     private long sessionStart, sessionFightTicks, respawnAtMs, dungeonCheckAt, tagScanTick = -1;
     private boolean inDungeonCache;
@@ -259,6 +265,7 @@ public class AutoSlayerMod {
             bossMode = false;
             cachedBoss = null;
             cachedMiniboss = null;
+            activeBeacon = null;
             release();
             say("Slayer type: " + NAMES[type]);
         }
@@ -273,6 +280,7 @@ public class AutoSlayerMod {
             bossMode = false;
             cachedBoss = null;
             cachedMiniboss = null;
+            activeBeacon = null;
             runFinished = false;
             needJoin = false;
             dungeonDelay = 0;
@@ -286,6 +294,8 @@ public class AutoSlayerMod {
         bossMode = false;
         cachedBoss = null;
         cachedMiniboss = null;
+        activeBeacon = null;
+        questGuiTicks = 0;
         world = mc.theWorld;
         release();
         say(enabled ? "ON" : "OFF");
@@ -315,6 +325,7 @@ public class AutoSlayerMod {
             Arrays.fill(hpHist, 0F);
             cachedBoss = null;
             cachedMiniboss = null;
+            activeBeacon = null;
             if (!dungeonMode) { enabled = false; release(); return; }
             world = mc.theWorld;
         }
@@ -327,6 +338,7 @@ public class AutoSlayerMod {
                 learn(true);
             }
             Arrays.fill(hpHist, 0F);
+            activeBeacon = null;
             if (!dungeonMode && !autoRespawn) enabled = false;
             release();
             questActive = false;    // dying fails the slayer quest; the retry loop will retake it after respawn
@@ -397,6 +409,10 @@ public class AutoSlayerMod {
                 panicTicks = 0;
                 counterTicks = 0;
                 nextDodgeTick = 0;
+                activeBeacon = null;
+                beaconTicks = 0;
+                beaconStuckTicks = 0;
+                ignoredBeacons.clear();
             }
             say(bossMode ? (mini ? "Mini-boss detected (separate memory; not the slayer boss)" : "Real slayer boss detected") : "Back to farming");
             if (bossMode) {
@@ -441,6 +457,10 @@ public class AutoSlayerMod {
                 bSwing = false;
                 bScream = false;
                 tagScanTick = -1;
+                activeBeacon = null;
+                beaconTicks = 0;
+                beaconStuckTicks = 0;
+                snapshotExistingBeacons();
             }
         }
         if (mini) lastMiniTick = tickCounter;
@@ -453,6 +473,17 @@ public class AutoSlayerMod {
             heal();
             itemUseDelay = 2;
             return;
+        }
+
+        // Priority: pick up the Yang Glyph / beacon thrown by the boss before it explodes
+        if (pickBeacons && bossMode && !minibossMode && boss != null) {
+            BlockPos beacon = findBossBeacon(boss);
+            if (beacon != null) {
+                goToBeacon(beacon);
+                return;
+            }
+        } else {
+            activeBeacon = null;
         }
 
         if (escapeTicks > 0) {
@@ -706,6 +737,7 @@ public class AutoSlayerMod {
             questActive = true;
             questRequested = false;
             questAttempts = 0;
+            questGuiTicks = 0;
         }
         if (slayerMsg && up.contains("QUEST") && up.contains("COMPLETE")) {
             questActive = false;    // boss killed: quest is done, take the next one (same tier)
@@ -770,6 +802,7 @@ public class AutoSlayerMod {
         float frac = mc.thePlayer.getHealth() / mc.thePlayer.getMaxHealth();
         String state = frac < lowLine() ? "Low HP, waiting"
                 : dungeonDelay > 0 ? "Joining / waiting"
+                : activeBeacon != null ? "Picking beacon"
                 : escapeTicks > 0 ? "Dodging" : counterTicks > 0 ? "Counter-attack"
                 : bossMode ? "Boss fight" : "Farming";
         String what = dungeonMode ? "Dungeon " + FLOORS[floorIdx] : NAMES[type];
@@ -1052,6 +1085,116 @@ public class AutoSlayerMod {
                 if (w != null) try { w.close(); } catch (Exception ignored2) { }
             }
         } catch (Exception ignored) { }
+    }
+
+    /** Remembers any beacons already in the area before the boss spawns so we only chase thrown boss beacons. */
+    private void snapshotExistingBeacons() {
+        ignoredBeacons.clear();
+        if (mc.theWorld == null) return;
+        for (TileEntity te : mc.theWorld.loadedTileEntityList) {
+            if (te instanceof TileEntityBeacon && te.getPos() != null) {
+                ignoredBeacons.add(te.getPos());
+            }
+        }
+    }
+
+    /** Finds a newly placed beacon block (Yang Glyph) thrown by the boss near the fight. */
+    private BlockPos findBossBeacon(EntityLivingBase boss) {
+        if (activeBeacon != null) {
+            if (mc.theWorld.getBlockState(activeBeacon).getBlock() != Blocks.beacon) {
+                say("Beacon picked up!");
+                activeBeacon = null;
+                beaconTicks = 0;
+                beaconStuckTicks = 0;
+            } else if (beaconTicks > 120) {
+                ignoredBeacons.add(activeBeacon);
+                activeBeacon = null;
+                beaconTicks = 0;
+                beaconStuckTicks = 0;
+            } else {
+                return activeBeacon;
+            }
+        }
+        BlockPos best = null;
+        double bestDist = 26.0;
+        for (TileEntity te : mc.theWorld.loadedTileEntityList) {
+            if (!(te instanceof TileEntityBeacon)) continue;
+            BlockPos pos = te.getPos();
+            if (pos == null || ignoredBeacons.contains(pos)) continue;
+            if (mc.theWorld.getBlockState(pos).getBlock() != Blocks.beacon) continue;
+            double bx = pos.getX() + 0.5, by = pos.getY() + 0.5, bz = pos.getZ() + 0.5;
+            double bossDist = boss.getDistance(bx, by, bz);
+            double playerDist = mc.thePlayer.getDistance(bx, by, bz);
+            if (bossDist > 26.0 && playerDist > 26.0) continue;
+            if (playerDist < bestDist) {
+                bestDist = playerDist;
+                best = pos;
+            }
+        }
+        if (best != null) {
+            activeBeacon = best;
+            beaconTicks = 0;
+            beaconStuckTicks = 0;
+            aotvAimed = false;
+            say("Beacon detected! Going to pick it up");
+        }
+        return activeBeacon;
+    }
+
+    /** Runs/teleports directly to the boss's thrown beacon to touch and defuse it. */
+    private void goToBeacon(BlockPos pos) {
+        beaconTicks++;
+        Vec3 eyes = mc.thePlayer.getPositionEyes(1.0F);
+        double tx = pos.getX() + 0.5;
+        double ty = pos.getY() + 0.5;
+        double tz = pos.getZ() + 0.5;
+        double dx = tx - eyes.xCoord;
+        double dy = ty - eyes.yCoord;
+        double dz = tz - eyes.zCoord;
+        double flat = Math.sqrt(dx * dx + dz * dz);
+        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        mc.thePlayer.rotationYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90F;
+        mc.thePlayer.rotationPitch = (float) -Math.toDegrees(Math.atan2(dy, flat));
+
+        boolean needMove = flat > 0.6 || Math.abs(pos.getY() - mc.thePlayer.posY) > 1.0;
+        boolean wantMove = needMove && groundAhead(mc.thePlayer.rotationYaw, 1.2, 4);
+        boolean above = pos.getY() - mc.thePlayer.posY > 0.5;
+        press(mc.gameSettings.keyBindForward, wantMove);
+        press(mc.gameSettings.keyBindSprint, wantMove);
+        if (wantMove && !mc.thePlayer.isSprinting() && !mc.thePlayer.isCollidedHorizontally) {
+            mc.thePlayer.setSprinting(true);
+        }
+        press(mc.gameSettings.keyBindBack, false);
+        press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally || (above && flat < 4.0));
+
+        double moved = Math.abs(mc.thePlayer.posX - lastX) + Math.abs(mc.thePlayer.posZ - lastZ);
+        lastX = mc.thePlayer.posX;
+        lastZ = mc.thePlayer.posZ;
+        beaconStuckTicks = (needMove && moved < 0.03) ? beaconStuckTicks + 1 : 0;
+        if (beaconStuckTicks > 12) {
+            if (beaconStuckTicks % 16 == 0) strafeRight = !strafeRight;
+            press(mc.gameSettings.keyBindRight, strafeRight);
+            press(mc.gameSettings.keyBindLeft, !strafeRight);
+            press(mc.gameSettings.keyBindJump, true);
+        } else {
+            press(mc.gameSettings.keyBindRight, false);
+            press(mc.gameSettings.keyBindLeft, false);
+        }
+
+        // Teleport toward a far beacon using AOTV if safe ground is ahead
+        if (aotvDelay == 0 && dist > aotvDistance && findSlot(aotvItem) >= 0
+                && groundAhead(mc.thePlayer.rotationYaw, Math.min(11.0, flat), 10)) {
+            if (aotvAimed) {
+                useItem(aotvItem);
+                aotvAimed = false;
+                aotvDelay = aotvCooldown;
+                beaconStuckTicks = 0;
+            } else {
+                aotvAimed = true;
+            }
+        } else {
+            aotvAimed = false;
+        }
     }
 
     private void fight(EntityLivingBase t) {
@@ -1497,7 +1640,8 @@ public class AutoSlayerMod {
         if (questCommand.toLowerCase().startsWith("use:")) {
             useItem(questCommand.substring(4).trim());                       // e.g. a Batphone item in the hotbar
         } else {
-            mc.thePlayer.sendChatMessage(String.format(questCommand, typeName, questTier));
+            String cmd = questCommand.contains("%") ? String.format(questCommand, typeName, questTier) : questCommand;
+            mc.thePlayer.sendChatMessage(cmd);
         }
         questGuiTicks = 300;   // 15 seconds in which menu clicking is allowed
         questClickDelay = 10;
@@ -1551,6 +1695,7 @@ public class AutoSlayerMod {
     }
 
     private boolean useSlot(int slot) {
+        if (slot < 0 || slot >= 9) return false;
         ItemStack stack = mc.thePlayer.inventory.getStackInSlot(slot);
         if (stack == null) return false;
         int previous = mc.thePlayer.inventory.currentItem;
@@ -1577,9 +1722,15 @@ public class AutoSlayerMod {
 
     private boolean isSword(ItemStack s) {
         if (s == null || !(s.getItem() instanceof ItemSword)) return false;
-        String name = StringUtils.stripControlCodes(s.getDisplayName());
+        String name = StringUtils.stripControlCodes(s.getDisplayName()).toLowerCase();
         // Swords that are really your wands or orb don't count as weapons
-        return !name.contains(healItem) && !name.contains(fireWand) && !name.contains(orbItem) && !name.contains(aotvItem) && !name.contains(iceWand);
+        return !containsIgnoreCase(name, healItem) && !containsIgnoreCase(name, fireWand)
+                && !containsIgnoreCase(name, orbItem) && !containsIgnoreCase(name, aotvItem)
+                && !containsIgnoreCase(name, iceWand);
+    }
+
+    private static boolean containsIgnoreCase(String lowHaystack, String needle) {
+        return needle != null && !needle.isEmpty() && lowHaystack.contains(needle.toLowerCase());
     }
 
     /** True if the item's description has the marker (like RIGHT CLICK) and no teleport. Cached, tooltips are slow. */
@@ -2084,6 +2235,7 @@ public class AutoSlayerMod {
             autoRespawn = Boolean.parseBoolean(opt(pr, "autoRespawn", String.valueOf(autoRespawn)));
             showHud = Boolean.parseBoolean(opt(pr, "showHud", String.valueOf(showHud)));
             debugItems = Boolean.parseBoolean(opt(pr, "debugItems", String.valueOf(debugItems)));
+            pickBeacons = Boolean.parseBoolean(opt(pr, "pickBeacons", String.valueOf(pickBeacons)));
             f.getParentFile().mkdirs();
             FileOutputStream out = null;
             try {
