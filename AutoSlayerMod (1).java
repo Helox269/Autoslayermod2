@@ -59,6 +59,17 @@ public class AutoSlayerMod {
     private String fireWand = "Fire Veil Wand";      // part of your fire wand's name
     private String orbItem = "Mana Flux";                // part of your power orb's name
     private String aotvItem = "Aspect of the Void";    // part of your teleport item's name
+    // Mini-bosses: comma-separated distinctive name PARTS from their overhead tags.
+    // Configure these in config/autoslayer/settings.properties. They are targets to kill,
+    // but are NOT the actual slayer boss and never update the real-boss tier/profile.
+    private String minibossNames = "";
+    // Auto quest: when the quest ends (boss killed, or failed after you die), take the SAME tier again
+    private boolean autoQuest = true;
+    private String questCommand = "/slayer %s %d";  // %s = slayer type, %d = tier number. TEST this command on FakePixel first!
+    private int questTier = 4;                      // last known quest tier (read from the quest/boss name, e.g. "... IV")
+    private boolean questActive = true;             // we believe a slayer quest is currently running
+    private boolean questRequested;                 // command sent, waiting for the server to confirm
+    private long questRetryAt;                      // resend the command if no confirmation by then
     private double aotvDistance = 14.0;             // teleport when the target is farther than this
     private int aotvCooldown = 20;                  // ticks between teleports (20 = 1 second)
     private String iceWand = "Ice Spray Wand";      // part of your ice wand's name
@@ -142,6 +153,9 @@ public class AutoSlayerMod {
     private final boolean[] hitSeen = new boolean[21];
     private final float[] hpHist = new float[20]; // health over the last second
     private int floorIdx, dungeonDelay;
+    private boolean minibossMode;               // the current "boss" is actually a mini-boss: it gets its own memory profile
+    private long lastMiniTick = -1000;          // last tick a mini-boss was seen (keeps its fight going briefly)
+    private final java.util.Set<Integer> miniCache = new java.util.HashSet<Integer>(); // entity ids of tagged mini-bosses
 
     // ---- Boss brain: learns where the boss hurts you, how it moves, and what it does before big attacks ----
     private static final String[] STATES = {"CHASE", "RETREAT", "STILL", "DASH", "AIR", "TELEPORT", "CIRCLE"};
@@ -160,6 +174,11 @@ public class AutoSlayerMod {
     private final double[] stateDmg = new double[7];      // damage taken while the boss was in each movement state
     private final double[] stateTicks = new double[7];
     private final int[] trans = new int[49];              // movement state -> next state counts
+    // Second-order Markov memory: (previous state, current state) -> next state.
+    // This catches sequences such as STILL -> DASH -> TELEPORT, not just isolated moves.
+    private final int[] seqTrans = new int[7 * 7 * 7];
+    private int predictedState = -1;
+    private long lastSequencePrediction = -1000;
     private final double[] bxHist = new double[4], bzHist = new double[4];
     private int bState = S_CIRCLE, prevState = S_CIRCLE, stateAge, lastEvent = -1;
     private int airTicks, stillTicks, histN, lastCell, goalCell = -1, goalTicks;
@@ -185,6 +204,9 @@ public class AutoSlayerMod {
     private boolean inDungeonCache;
     private EntityLivingBase cachedBoss;
     private double tagFrac = -1;
+    // Absolute boss-HP learning for attacks tied to a fixed health value (e.g. T4 Voidgloom near 76M).
+    private double tagHp = -1, tagMaxHp = -1, lastObservedBossHp = -1, learnedBurstHp = -1;
+    private boolean learnedBurstTriggered;
     private String tagStr = "";
     private final Map<String, Boolean> abilityCache = new HashMap<String, Boolean>();
     // Chat from other players is not a boss sign ("[MVP+] Steve: hi"); boss lines start with [BOSS]
@@ -270,6 +292,8 @@ public class AutoSlayerMod {
             }
             if (!dungeonMode) enabled = false;
             release();
+            questActive = false;    // dying fails the slayer quest; the retry loop will retake it after respawn
+            questRequested = false;
             long now = System.currentTimeMillis();
             if (autoRespawn && now >= respawnAtMs) { // click Respawn for you, retry every 2 seconds
                 respawnAtMs = now + 2000;
@@ -278,6 +302,10 @@ public class AutoSlayerMod {
             return;
         }
         if (mc.currentScreen != null) { release(); return; }
+        if (autoQuest && !dungeonMode && mc.thePlayer.getHealth() > 0
+                && !questActive && (!questRequested || System.currentTimeMillis() >= questRetryAt)) {
+            takeQuest();   // dead by a T4 boss -> T4 quest again, dead by T3 -> T3, and so on
+        }
         if (attackDelay > 0) attackDelay--;
         if (healDelay > 0) healDelay--;
         if (wandDelay > 0) wandDelay--;
@@ -286,6 +314,7 @@ public class AutoSlayerMod {
         if (aotvDelay > 0) aotvDelay--;
         tickCounter++;
         if (tickCounter % 600 == 0) abilityCache.clear();
+        if (tickCounter % 20 == 0) refreshMinibossCache();
         float hpNow = mc.thePlayer.getHealth();
         float hpOld = hpHist[hpIdx];
         hpHist[hpIdx] = hpNow;
@@ -308,12 +337,22 @@ public class AutoSlayerMod {
         if (dungeonMode && handleDungeon()) return;
 
         EntityLivingBase boss = findBoss();
+        boolean mini = false;
+        if (boss == null && tickCounter % 5 == 0) {
+            boss = findMiniboss();
+            mini = boss != null;
+        }
+        if (minibossMode && tickCounter - lastMiniTick > 100) minibossMode = false; // its fight is over
         if ((boss != null) != bossMode) {
             bossMode = boss != null;
-            say(bossMode ? "Boss fight mode" : "Back to farming");
+            minibossMode = mini;   // a real boss is never a mini-boss; a mini-boss gets its own learned strategy
+            say(bossMode ? (mini ? "Mini-boss detected (separate memory; not the slayer boss)" : "Real slayer boss detected") : "Back to farming");
             if (bossMode) {
                 inFight = true;
                 lastBossFrac = 1.0;
+                lastObservedBossHp = -1;
+                learnedBurstTriggered = false;
+                tagHp = tagMaxHp = -1;
                 Arrays.fill(hitSeen, false);
                 lastHitTick = 0;
                 nextDodgeTick = 0;
@@ -346,6 +385,7 @@ public class AutoSlayerMod {
                 learn(false);
             }
         }
+        if (mini) lastMiniTick = tickCounter;
         if (bossMode && boss != null) brainTick(boss); // watch it every tick, even while dodging or healing
 
         if (escapeTicks > 0) {
@@ -414,12 +454,72 @@ public class AutoSlayerMod {
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
             String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+            // A configured mini-boss must never be promoted to the real slayer-boss target,
+            // even if its overhead tag also contains the player's name / spawn attribution.
+            if (isMinibossTagged(name)) continue;
             if (name.endsWith(tag) || name.contains(owned)) {
-                EntityLivingBase boss = nearestMob(en, 6.0);
+                int t = romanTier(name);
+                if (t > 0) questTier = t;   // "Revenant Horror IV" -> remember we are on tier 4
+                EntityLivingBase boss = resolveTaggedMob(en);
                 if (boss != null) return boss;
             }
         }
         return null;
+    }
+
+    /** The mob a name tag belongs to: closest mob of the right class standing under the tag, preferring the beefier one.
+     *  (nearestMob could pick a mini-boss or a passer-by mob standing beside the tag instead of the real boss.) */
+    private EntityLivingBase resolveTaggedMob(Entity tag) {
+        EntityLivingBase best = null;
+        double bestScore = Double.MAX_VALUE;
+        Class<?> kind = dungeonMode ? EntityMob.class : MOBS[type];
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityLivingBase) || !kind.isInstance(en) || en.isDead) continue;
+            if (((EntityLivingBase) en).getHealth() <= 0) continue;
+            if (Math.abs(en.posY - tag.posY) > 3.0) continue;
+            double hd = Math.hypot(en.posX - tag.posX, en.posZ - tag.posZ);
+            if (hd > 4.0) continue;
+            // tie-break toward higher max health: the boss is always the beefier mob under its own tag
+            double score = hd - Math.min(((EntityLivingBase) en).getMaxHealth(), 5000.0) * 0.0002;
+            if (score < bestScore) { bestScore = score; best = (EntityLivingBase) en; }
+        }
+        return best;
+    }
+
+    /** A mini-boss name tag carries one of the configured name parts. */
+    private boolean isMinibossTagged(String name) {
+        if (minibossNames.isEmpty()) return false;
+        for (String part : minibossNames.split(",")) {
+            part = part.trim();
+            if (!part.isEmpty() && name.contains(part)) return true;
+        }
+        return false;
+    }
+
+    /** Finds a mini-boss by the name tag parts configured in settings.properties. */
+    private EntityLivingBase findMiniboss() {
+        if (dungeonMode || minibossNames.isEmpty()) return null;
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+            String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+            if (!isMinibossTagged(name)) continue;
+            EntityLivingBase mb = resolveTaggedMob(en);
+            if (mb != null) return mb;
+        }
+        return null;
+    }
+
+    /** Re-scans mini-boss tags every second so farming mode can prioritize killing them. */
+    private void refreshMinibossCache() {
+        miniCache.clear();
+        if (dungeonMode || minibossNames.isEmpty()) return;
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+            String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+            if (!isMinibossTagged(name)) continue;
+            EntityLivingBase mb = resolveTaggedMob(en);
+            if (mb != null) miniCache.add(mb.getEntityId());
+        }
     }
 
     /** Nearest mob of the right kind. In dungeons, weaker mobs count as closer so they die first (fewer attackers). */
@@ -435,6 +535,7 @@ public class AutoSlayerMod {
             EntityLivingBase lv = (EntityLivingBase) en;
             double score = d;
             if (dungeonMode && !bossMode) score = d * (0.7 + 0.3 * Math.min(1F, lv.getHealth() / Math.max(1F, lv.getMaxHealth())));
+            if (!dungeonMode && !bossMode && miniCache.contains(en.getEntityId())) score *= 0.5; // kill tagged mini-bosses first
             if (score < bestScore) { bestScore = score; best = lv; }
         }
         return best;
@@ -445,6 +546,21 @@ public class AutoSlayerMod {
         String msg = StringUtils.stripControlCodes(e.message.getUnformattedText());
         if (dungeonMode && msg.contains(runEndText)) {
             runFinished = true;
+        }
+        String up = msg.toUpperCase();
+        if (up.contains("QUEST") && up.contains("STARTED")) {   // SLAYER QUEST STARTED: Revenant Horror IV
+            int t = romanTier(up);
+            if (t > 0) questTier = t;
+            questActive = true;
+            questRequested = false;
+        }
+        if (up.contains("QUEST") && (up.contains("COMPLETED") || up.contains("COMPLETE"))) {
+            questActive = false;    // boss killed: quest is done, take the next one (same tier)
+            questRequested = false;
+        }
+        if (up.contains("QUEST") && up.contains("FAILED")) {
+            questActive = false;    // died to the boss: the quest failed, retake the SAME tier
+            questRequested = false;
         }
         if (bossMode && (msg.startsWith("[BOSS]") || !PLAYER_CHAT.matcher(msg).find())) {
             String key = norm(msg);
@@ -513,7 +629,8 @@ public class AutoSlayerMod {
                     + " | boss hit " + Math.round(bigHitSize * 100) + "% | signs " + knownSigns() + (bestInterval() > 0 ? " | every " + bestInterval() + "s" : ""),
                     HUD_X, HUD_Y + 30, 0xFF5555);
             String plan = memoryReady() && goalCell >= 0 ? "stand " + zoneName(goalCell) : "scouting safe spots";
-            mc.fontRendererObj.drawStringWithShadow("Plan: " + plan + " | boss is " + STATES[bState] + bossEta(), HUD_X, HUD_Y + 40, 0xFFAA00);
+            mc.fontRendererObj.drawStringWithShadow("Plan: " + plan + " | boss is " + STATES[bState]
+                + (predictedState >= 0 ? " -> " + STATES[predictedState] : "") + bossEta(), HUD_X, HUD_Y + 40, 0xFFAA00);
         }
         mc.fontRendererObj.drawStringWithShadow("Bosses " + bossKills + " | Deaths " + deaths + sessionText(), HUD_X, HUD_Y + 20, 0xFFFFFF);
     }
@@ -567,6 +684,7 @@ public class AutoSlayerMod {
     // ---- Memory: one profile per boss type / dungeon floor, saved in .minecraft/config/autoslayer/ ----
 
     private String currentKey() {
+        if (minibossMode && !dungeonMode) return "miniboss-" + NAMES[type];
         return dungeonMode ? FLOORS[floorIdx] : NAMES[type];
     }
 
@@ -601,6 +719,9 @@ public class AutoSlayerMod {
         Arrays.fill(stateDmg, 0);
         Arrays.fill(stateTicks, 0);
         Arrays.fill(trans, 0);
+        Arrays.fill(seqTrans, 0);
+        predictedState = -1;
+        lastSequencePrediction = -1000;
         sig.clear();
         recentSig.clear();
         bossKills = 0;
@@ -614,6 +735,9 @@ public class AutoSlayerMod {
         Arrays.fill(phaseCare, 0);
         Arrays.fill(cellPenalty, 0);
         deathLog.clear();
+        learnedBurstHp = -1;
+        lastObservedBossHp = -1;
+        learnedBurstTriggered = false;
         nextDodgeTick = 0;
         goalCell = -1;
     }
@@ -652,11 +776,13 @@ public class AutoSlayerMod {
             pr.setProperty("hits", joinI(hitCounts));
             pr.setProperty("iv", joinI(intervalCounts));
             pr.setProperty("bigHit", String.valueOf(bigHitSize));
+            pr.setProperty("learnedBurstHp", String.valueOf(learnedBurstHp));
             pr.setProperty("cellDmg", joinD(cellDmg));
             pr.setProperty("cellTime", joinD(cellTime));
             pr.setProperty("stateDmg", joinD(stateDmg));
             pr.setProperty("stateTicks", joinD(stateTicks));
             pr.setProperty("trans", joinI(trans));
+            pr.setProperty("seqTrans", joinI(seqTrans));
             pr.setProperty("kills", String.valueOf(bossKills));
             pr.setProperty("deaths", String.valueOf(deaths));
             pr.setProperty("fightTicks", String.valueOf(totalFightTicks));
@@ -708,11 +834,13 @@ public class AutoSlayerMod {
             parseI(pr.getProperty("hits", ""), hitCounts);
             parseI(pr.getProperty("iv", ""), intervalCounts);
             bigHitSize = Float.parseFloat(pr.getProperty("bigHit", "0"));
+            learnedBurstHp = Double.parseDouble(pr.getProperty("learnedBurstHp", "-1"));
             parseD(pr.getProperty("cellDmg", ""), cellDmg);
             parseD(pr.getProperty("cellTime", ""), cellTime);
             parseD(pr.getProperty("stateDmg", ""), stateDmg);
             parseD(pr.getProperty("stateTicks", ""), stateTicks);
             parseI(pr.getProperty("trans", ""), trans);
+            parseI(pr.getProperty("seqTrans", ""), seqTrans);
             bossKills = Integer.parseInt(pr.getProperty("kills", "0"));
             deaths = Integer.parseInt(pr.getProperty("deaths", "0"));
             totalFightTicks = Long.parseLong(pr.getProperty("fightTicks", "0"));
@@ -948,6 +1076,7 @@ public class AutoSlayerMod {
         tagScanTick = tickCounter;
         TreeSet<String> set = new TreeSet<String>();
         double frac = -1;
+        double currentHp = -1, maximumHp = -1;
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!en.hasCustomName() || en.getDistanceToEntity(boss) > 4) continue;
             String raw = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
@@ -955,8 +1084,9 @@ public class AutoSlayerMod {
                 Matcher m = HP_PATTERN.matcher(raw);
                 if (m.find()) {
                     try {
-                        double max = parseNum(m.group(2));
-                        if (max > 0) frac = Math.min(1.0, parseNum(m.group(1)) / max);
+                        maximumHp = parseNum(m.group(2));
+                        currentHp = parseNum(m.group(1));
+                        if (maximumHp > 0) frac = Math.min(1.0, currentHp / maximumHp);
                     } catch (NumberFormatException ignored) { }
                 }
             }
@@ -965,6 +1095,8 @@ public class AutoSlayerMod {
             if (!t.isEmpty()) set.add(t);
         }
         tagFrac = frac;
+        tagHp = currentHp;
+        tagMaxHp = maximumHp;
         String out = set.toString();
         tagStr = out.length() > 80 ? out.substring(0, 80) : out;
     }
@@ -983,6 +1115,17 @@ public class AutoSlayerMod {
     /** Watches the boss health and runs away when it passes one of BOSS_ESCAPE_PERCENT. */
     private void checkBossThresholds(EntityLivingBase boss) {
         double f = bossFraction(boss);
+        // Learn and replay absolute-HP attack phases, even when the server's boss max HP changes.
+        // The learned trigger is deliberately above the HP where the previous death happened.
+        if (tagHp > 0 && learnedBurstHp > 0 && !learnedBurstTriggered) {
+            if (lastObservedBossHp < 0 || (lastObservedBossHp > learnedBurstHp && tagHp <= learnedBurstHp)) {
+                if (tagHp <= learnedBurstHp) {
+                    learnedBurstTriggered = true;
+                    predictedAttack("Learned dangerous boss HP phase near " + Math.round(learnedBurstHp / 1000000.0) + "M");
+                }
+            }
+        }
+        if (tagHp > 0) lastObservedBossHp = tagHp;
         if (f < 0) return;
         for (int th : BOSS_ESCAPE_PERCENT) tryEscape(th, f);
         for (int b = 1; b <= 19; b++) {
@@ -1025,7 +1168,9 @@ public class AutoSlayerMod {
     private double bossFraction(EntityLivingBase boss) {
         scanTags(boss);
         if (tagFrac >= 0) return tagFrac;
-        return boss.getMaxHealth() > 0 ? boss.getHealth() / boss.getMaxHealth() : -1;
+        // 20/20 just means "the server never synced a real health value" (true for most mobs on FakePixel/Hypixel)
+        if (boss.getMaxHealth() > 20F) return boss.getHealth() / boss.getMaxHealth();
+        return -1;
     }
 
     private double parseNum(String t) {
@@ -1035,6 +1180,27 @@ public class AutoSlayerMod {
         if (c == 'K') mult = 1e3; else if (c == 'M') mult = 1e6; else if (c == 'B') mult = 1e9;
         if (mult > 1) t = t.substring(0, t.length() - 1);
         return Double.parseDouble(t) * mult;
+    }
+
+    /** Roman numeral at the end of a boss/quest name: "Revenant Horror IV" -> 4. Returns -1 if none. */
+    private static int romanTier(String name) {
+        Matcher m = Pattern.compile("\\b(IV|V|III|II|I)\\b").matcher(name.toUpperCase());
+        if (!m.find()) return -1;
+        String r = m.group(1);
+        if (r.equals("IV")) return 4;
+        if (r.equals("V")) return 5;
+        if (r.equals("III")) return 3;
+        if (r.equals("II")) return 2;
+        return 1;
+    }
+
+    /** Sends the take-quest command for the remembered type and tier, and arms a retry in case it fails. */
+    private void takeQuest() {
+        String typeName = NAMES[type].toLowerCase();
+        mc.thePlayer.sendChatMessage(String.format(questCommand, typeName, questTier));
+        questRequested = true;
+        questRetryAt = System.currentTimeMillis() + 15000; // no "quest started" by then: send again
+        say("Taking " + NAMES[type] + " tier " + questTier + " quest");
     }
 
     /** Runs away from the nearest enemy, but never toward an edge. */
@@ -1241,8 +1407,13 @@ public class AutoSlayerMod {
 
         stateAge++;
         if (st != bState) {
-            trans[bState * 7 + st]++;
-            prevState = bState;
+            int fromState = bState;
+            trans[fromState * 7 + st]++;
+            if (prevState >= 0) {
+                int sequenceIndex = (prevState * 7 + fromState) * 7 + st;
+                seqTrans[sequenceIndex]++;
+            }
+            prevState = fromState;
             bState = st;
             stateAge = 0;
             if (isEvent(st)) {
@@ -1257,7 +1428,30 @@ public class AutoSlayerMod {
                 lastEvent = st;
             }
         }
+        predictNextMovement();
         watchBoss(boss);
+    }
+
+    /** Predicts the next boss movement from the last TWO observed states. */
+    private void predictNextMovement() {
+        if (prevState < 0 || tickCounter - lastSequencePrediction < 12) return;
+        int base = (prevState * 7 + bState) * 7;
+        int total = 0, bestState = -1, bestCount = 0;
+        for (int nextState = 0; nextState < 7; nextState++) {
+            int count = seqTrans[base + nextState];
+            total += count;
+            if (count > bestCount) { bestCount = count; bestState = nextState; }
+        }
+        predictedState = bestState;
+        // Only trust a sequence after at least 3 observations and 65% agreement.
+        // Still/wind-up, dash and teleport are treated as danger signals.
+        if (total >= 3 && bestState >= 0 && bestCount * 100 >= total * 65
+                && (bestState == S_STILL || bestState == S_DASH || bestState == S_TELEPORT)
+                && tickCounter - lastSequencePrediction >= 40) {
+            lastSequencePrediction = tickCounter;
+            signal("PREDICT:" + STATES[prevState] + ">" + STATES[bState] + ">" + STATES[bestState]);
+            predictedAttack("Learned movement sequence predicts " + STATES[bestState]);
+        }
     }
 
     private boolean memoryReady() {
@@ -1347,6 +1541,10 @@ public class AutoSlayerMod {
         if (spots.length() > 0) say("Hits hard near boss HP: " + spots);
         String habits = movementHabits();
         if (habits.length() > 0) say(habits);
+        if (predictedState >= 0) say("Sequence model currently expects: " + STATES[predictedState]);
+        int learnedSequences = 0;
+        for (int v : seqTrans) if (v >= 3) learnedSequences++;
+        say("Learned movement sequences: " + learnedSequences);
         double totD = 0, totT = 0;
         for (int i = 0; i < 7; i++) { totD += stateDmg[i]; totT += stateTicks[i]; }
         int pain = -1;
@@ -1399,6 +1597,15 @@ public class AutoSlayerMod {
         int ph = phaseNow();
         int bossPct = (int) Math.round(Math.max(0.0, lastBossFrac) * 100);
         List<String> notes = new ArrayList<String>();
+        // If the last observed boss HP was around the lethal phase, learn to escape earlier next attempt.
+        if (tagHp > 0 && tagMaxHp > 0) {
+            double lead = Math.max(3000000.0, tagMaxHp * 0.06); // at least 3M or 6% of boss max HP
+            double saferTrigger = Math.min(tagMaxHp, tagHp + lead);
+            if (learnedBurstHp < 0 || saferTrigger > learnedBurstHp) {
+                learnedBurstHp = saferTrigger;
+                notes.add("escape before boss reaches " + Math.round(learnedBurstHp / 1000000.0) + "M HP");
+            }
+        }
         String cause;
 
         caution = Math.min(6, caution + 1);
@@ -1449,7 +1656,7 @@ public class AutoSlayerMod {
         }
         deathLog.add("boss at " + bossPct + "%, " + cause);
         while (deathLog.size() > 8) deathLog.remove(0);
-        say("Died (" + cause + ") with the boss at " + bossPct + "%. New plan, caution " + caution + ":");
+        say("Died (" + cause + ") with the boss at " + bossPct + "%" + (tagHp > 0 ? " / " + Math.round(tagHp / 1000000.0) + "M HP" : "") + ". New plan, caution " + caution + ":");
         for (int i = 0; i < notes.size() && i < 4; i++) say(" - " + notes.get(i));
     }
 
@@ -1461,6 +1668,7 @@ public class AutoSlayerMod {
             if (phaseCare[q] > 0) out.add("extra careful while the boss is at " + (100 - q * 25) + "-" + (75 - q * 25) + "%");
         }
         if (bigHitSize > 0) out.add("tank a big hit only with " + Math.round((bigHitSize + tankMargin()) * 100) + "%+ health");
+        if (learnedBurstHp > 0) out.add("escape before dangerous phase at " + Math.round(learnedBurstHp / 1000000.0) + "M boss HP");
         if (escapeExtra > 0) out.add("run " + (escapeExtra / 20.0) + "s longer from big attacks");
         if (kiteNoHeal) out.add("back off while the heal recharges");
         StringBuilder bad = new StringBuilder();
@@ -1538,11 +1746,14 @@ public class AutoSlayerMod {
             joinCommand = opt(pr, "joinCommand", joinCommand);
             dungeonText = opt(pr, "dungeonText", dungeonText);
             runEndText = opt(pr, "runEndText", runEndText);
+            minibossNames = opt(pr, "minibossNames", minibossNames);
+            autoQuest = Boolean.parseBoolean(opt(pr, "autoQuest", String.valueOf(autoQuest)));
+            questCommand = opt(pr, "questCommand", questCommand);
             autoRespawn = Boolean.parseBoolean(opt(pr, "autoRespawn", String.valueOf(autoRespawn)));
             showHud = Boolean.parseBoolean(opt(pr, "showHud", String.valueOf(showHud)));
             f.getParentFile().mkdirs();
             FileOutputStream out = new FileOutputStream(f);
-            pr.store(out, "AutoSlayer settings: item names only need to be PART of the name. Restart the game after editing.");
+            pr.store(out, "AutoSlayer settings. minibossNames=comma-separated distinctive overhead-name parts; mini-bosses are not the real slayer boss. Restart after editing.");
             out.close();
         } catch (Exception ignored) { }
     }
