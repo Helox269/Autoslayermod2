@@ -78,7 +78,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "3.10", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "3.10.1", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -404,8 +404,10 @@ public class AutoSlayerMod {
     private String tagStr = "";
     private final Map<String, Boolean> abilityCache = new HashMap<String, Boolean>();
     // Chat from other players is not a boss sign ("[MVP+] Steve: hi"); boss lines start with [BOSS]
+    // v3.10.1: every repeat is POSSESSIVE (++, *+, ?+). The old version backtracked without limit on lines made
+    // only of symbols (such as a row of "-" or the box-drawing bar), which froze the whole game on Java 8.
     private static final Pattern PLAYER_CHAT = Pattern.compile("^(?!\\[(?:NPC|BOSS)\\])(Party > |Guild > |Co-op > |From |To )?"
-            + "(?:(?:\\[[^\\]]{1,24}\\]|[^A-Za-z0-9\\[\\]: ]{1,3}) ?)*[A-Za-z0-9_]{3,16}(?: [^A-Za-z0-9: ]{1,3})?: ");
+            + "(?:(?:\\[[^\\]]{1,24}+\\]|[^A-Za-z0-9_\\[\\]: ]++) ?+)*+[A-Za-z0-9_]{3,16}+(?: [^A-Za-z0-9: ]{1,3}+)?+: ");
 
     @Mod.EventHandler
     public void init(FMLInitializationEvent e) {
