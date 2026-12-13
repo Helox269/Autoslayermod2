@@ -19,6 +19,8 @@ import net.minecraft.entity.monster.EntityZombie;
 import net.minecraft.entity.passive.EntityWolf;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.block.Block;
+import net.minecraft.block.BlockFence;
+import net.minecraft.block.BlockWall;
 import net.minecraft.init.Blocks;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.tileentity.TileEntityBeacon;
@@ -27,6 +29,7 @@ import net.minecraft.inventory.Slot;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemAxe;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.ItemSkull;
 import net.minecraft.item.ItemSword;
 import net.minecraft.scoreboard.Score;
 import net.minecraft.scoreboard.ScoreObjective;
@@ -38,8 +41,12 @@ import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ScreenShotHelper;
 import net.minecraft.util.StringUtils;
+import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.Vec3;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraft.command.CommandBase;
+import net.minecraft.command.ICommandSender;
+import net.minecraftforge.client.ClientCommandHandler;
 import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.fml.client.registry.ClientRegistry;
@@ -67,7 +74,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "2.2", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "3.0", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -96,7 +103,7 @@ public class AutoSlayerMod {
     private EntityLivingBase lastTarget;                // to count normal mob kills for the speed readout
     private int mobKills;
     private int mana = -1, maxMana = -1;                // read from the action bar
-    private boolean debugItems = true;                  // say "Used <item>" in chat so you can check the timing
+    private boolean debugItems = false;                  // say "Used <item>" in chat so you can check the timing
     private int questGuiTicks, questClickDelay;         // while > 0 the bot may click through the slayer menu
     private int questAttempts;                       // commands sent without a confirmation
     private long questRetryAt;                      // resend the command if no confirmation by then
@@ -106,7 +113,6 @@ public class AutoSlayerMod {
     private String healPotion = "Healing";          // part of your backup healing potion's name
     private int healDelayTicks = 140;               // ticks the heal is considered active (140 = 7s)
     private int potionDelay;                        // ticks between backup-potion uses
-    private int swapSwordDelay;                     // ticks between backup-sword swaps
     private int pendingRestoreSlot = -1;            // hotbar slot to restore after a utility item was used
     private int pendingRestoreTicks;
     private int idleTicks;                          // ticks spent with no target (anti-AFK drift)
@@ -122,24 +128,57 @@ public class AutoSlayerMod {
     private int consecutiveDeaths;
     private long lastNoHealAlertTick = -10000;
     private int beaconClickDelay;
-    // v22: auto sell, scoreboard quest sync, dump key, stray menu closer
-    private boolean autoSell = false;                   // sell the inventory when it is full (needs the sell menu: Booster Cookie)
-    private String sellCommand = "/trades";             // opens the sell menu. "use:Item Name" right-clicks a hotbar item instead
-    private int sellFreeSlots = 1;                      // sell when this many (or fewer) inventory slots are free
-    private String sellProtect = "booster cookie,skyblock menu,pet,wither key,blood key,dungeon key";   // name parts that are NEVER sold
+    // v23: item cooldown learning, safety pause, dump key
+    private String lastUsedItem = "";
+    private long lastUsedTick = -1000;
+    private boolean safetyPauseOnChat = true;
+    private String lastActionBar = "";
+    private final java.util.LinkedList<String> chatLog = new java.util.LinkedList<String>();
+    private final KeyBinding dumpKey = new KeyBinding("Dump game text to file", Keyboard.KEY_G, "Auto Slayer");
+    private static final Pattern COOLDOWN_PATTERN = Pattern.compile("cooldown[^0-9]*([0-9]+)\\s*s", Pattern.CASE_INSENSITIVE);
+    // v2.4: auto sell, scoreboard quest sync, T4 hits-phase, session/state tracking
+    private boolean autoSell = false;
+    private String sellCommand = "/trades";
+    private int sellFreeSlots = 1;
+    private String sellProtect = "booster cookie,skyblock menu,pet,wither key,blood key,dungeon key";
     private int sellGuiTicks, sellClickDelay, sellCount, sellFails, sellTotal, lastSellSlot = -1;
     private boolean sellOpened;
     private long sellRetryAt;
     private final Map<Integer, Integer> sellTries = new HashMap<Integer, Integer>();
     private String[] sellProtectParts = new String[0];
     private String sellProtectSource = null;
-    private boolean syncTypeFromScoreboard = true;      // follow the slayer type shown on the scoreboard
-    private boolean questSeenOnBoard;                   // the scoreboard has shown a "Slayer Quest" line at least once
+    private boolean syncTypeFromScoreboard = true;
+    private boolean questSeenOnBoard;
     private int strayGuiTicks;
-    private String lastActionBar = "";
-    private final java.util.LinkedList<String> chatLog = new java.util.LinkedList<String>();
-    private final KeyBinding dumpKey = new KeyBinding("Dump game text to file", Keyboard.KEY_G, "Auto Slayer");
-    private int iceCooldown = 100;                  // ticks (100 = 5 seconds)
+    private int sessionDeaths;
+    private EntityLivingBase lastSeenBoss;
+    private boolean questCompleteSeen;
+    private Object joinWorld;
+    private long lastTankSay;
+    private EntityLivingBase tagBossRef;
+    private boolean voidgloomHitsPhase;
+    // v2.5: laser phase state, mana-aware healing, throttled beacon scans
+    private long laserUntilTick = -1;               // laser phase is active until this tick (beacons skipped, retreat kept)
+    private int laserRetreatTicks = 150;            // how long to run during a 66%/33% laser phase (150 = 7.5s)
+    private long healNoManaUntil = -1;              // heal item failed for mana: use the backup potion until then
+    private int healFailMana = -1;                  // the mana we had when the heal item last failed
+    private long healFailTick = -10000;
+    private long manaSeenTick = -10000;             // last tick the action bar gave us a mana value
+    private long beaconIdleScanTick = -10000;       // throttle for beacon scans while no boss fight is running
+    private long lastBeaconSayTick = -10000;        // keeps beacon chat lines from spamming
+    private boolean lookAtHeads = true;             // glance at T3/T4 Voidgloom Nukekubi floating heads
+    private Entity activeHead;
+    private int headLookTicks;
+    private final java.util.Set<Integer> ignoredHeads = new java.util.HashSet<Integer>();
+    private static final Pattern HITS_PATTERN = Pattern.compile("\\bhits?\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ROMAN_PATTERN = Pattern.compile("\\b(IV|V|III|II|I)\\b");
+    private static final Pattern NORM_PATTERN = Pattern.compile("[0-9.,/%:|]");
+    // v2.9: smart wall detection, line-of-sight filtering, persistent corner steering
+    private boolean skipWalledMobs = true;
+    private int wallAvoidDir = 1;
+    private int wallAvoidTicks;
+    private final Map<Integer, Long> wallSkipMap = new HashMap<Integer, Long>();
+    private int iceCooldown = 100;                 // ticks (100 = 5 seconds)
     private int wandCooldown = 100;                 // ticks (100 = 5 seconds)
     private int orbCooldown = 600;                  // ticks (600 = 30 seconds)
     // Dungeon loop: CHECK these on FakePixel, they are Hypixel's defaults
@@ -167,7 +206,7 @@ public class AutoSlayerMod {
     private int dungeonReadyDelay;
     private boolean dungeonStarted;
     private int mortClickDelay, mortSearchTicks;
-    private long dungeonRunStartMs, bestDungeonRunMs, lastDungeonRunMs;
+    private long dungeonRunStartMs, bestDungeonRunMs;
     private int dungeonRushBonus;
     private int dungeonDeaths;
     private int lastDungeonRoomX = Integer.MIN_VALUE, lastDungeonRoomZ = Integer.MIN_VALUE;
@@ -295,7 +334,6 @@ public class AutoSlayerMod {
     private final double[] phaseCare = new double[4];            // extra healing margin per quarter of boss health
     private final double[] cellPenalty = new double[CELLS];      // spots to avoid, set by deaths
     private final double[] fightCellDmg = new double[CELLS];     // damage per spot in the current fight
-    private final double[] fightPhaseDmg = new double[4];
     private final double[] dmgHist = new double[60];             // damage taken in each of the last 3 seconds
     private final List<String> deathLog = new ArrayList<String>();
     // v2 extras
@@ -305,12 +343,7 @@ public class AutoSlayerMod {
     private long beaconScanTick = -1;
     private boolean laser66Done, laser33Done;
     private final java.util.Set<BlockPos> ignoredBeacons = new java.util.HashSet<BlockPos>();
-    private int errorStreak, sessionKills, sessionDeaths;
-    private EntityLivingBase lastSeenBoss;   // the boss of the current fight, to tell a kill from a boss that just vanished
-    private boolean questCompleteSeen;
-    private Object joinWorld;                // the world we were in when the join command was sent
-    private long lastTankSay;
-    private EntityLivingBase tagBossRef;
+    private int errorStreak, sessionKills;
     private boolean deathHandled;          // the death was already processed (the death screen lasts many ticks)
     private int closeGuiDelay, guiOpenTicks;
     private long sessionStart, sessionFightTicks, respawnAtMs, dungeonCheckAt, tagScanTick = -1;
@@ -345,8 +378,8 @@ public class AutoSlayerMod {
         ClientRegistry.registerKeyBinding(floorKey);
         ClientRegistry.registerKeyBinding(infoKey);
         ClientRegistry.registerKeyBinding(dumpKey);
-        // On a phone the game loses focus whenever you switch apps; the pause menu would then freeze the bot
         if (mc.gameSettings != null) mc.gameSettings.pauseOnLostFocus = false;
+        ClientCommandHandler.instance.registerCommand(new AutoSlayerCommand());
         MinecraftForge.EVENT_BUS.register(this);
     }
 
@@ -386,6 +419,8 @@ public class AutoSlayerMod {
             keyTicks = 0;
             keyStuckTicks = 0;
             ignoredKeys.clear();
+            wallSkipMap.clear();
+            wallAvoidTicks = 0;
             needFreeChest = false;
             freeChestPos = null;
             freeChestTicks = 0;
@@ -397,6 +432,7 @@ public class AutoSlayerMod {
             release();
             dungeonStallTicks = 0;
             dungeonJoinRetries = 0;
+            if (!dungeonMode) flushRestore();
             say("Dungeon loop " + (dungeonMode ? "ON, floor " + FLOORS[floorIdx] : "OFF"));
             if (dungeonMode) { startSession(); checkEquipment(); }
         }
@@ -420,8 +456,11 @@ public class AutoSlayerMod {
         consecutiveDeaths = 0;
         beaconClickDelay = 0;
         world = mc.theWorld;
+        wallSkipMap.clear();
+        wallAvoidTicks = 0;
         if (enabled) { snapshotExistingBeacons(); startSession(); }
         release();
+        if (!enabled) flushRestore();   // never leave a wand in your hand after switching off
         say(enabled ? "ON" : "OFF");
         if (enabled) checkEquipment();
     }
@@ -433,7 +472,7 @@ public class AutoSlayerMod {
         try {
             tick();
             errorStreak = 0;
-        } catch (Exception ex) {       // a bug in here must never crash the game
+        } catch (Throwable ex) {       // a bug in here must never crash the game
             ex.printStackTrace();
             release();
             if (++errorStreak <= 3 && mc.thePlayer != null) say("Error: " + ex + " (see the game log)");
@@ -455,6 +494,8 @@ public class AutoSlayerMod {
             keyTicks = 0;
             keyStuckTicks = 0;
             ignoredKeys.clear();
+            wallSkipMap.clear();
+            wallAvoidTicks = 0;
             needFreeChest = false;
             freeChestPos = null;
             freeChestTicks = 0;
@@ -471,6 +512,11 @@ public class AutoSlayerMod {
         if (mc.thePlayer.getHealth() <= 0) {
             if (!deathHandled) {   // the death screen lasts many ticks: learn from the death only once
                 deathHandled = true;
+                pendingRestoreTicks = 0;      // a stale hotbar restore must not fire after respawn
+                pendingRestoreSlot = -1;
+                laserUntilTick = -1;
+                activeHead = null;
+                headLookTicks = 0;
                 boolean wasFight = inFight;
                 if (dungeonMode) recordDungeonMistake(true);
                 // Only learn from the death (and only fail the quest) if we actually died NEAR our
@@ -519,7 +565,7 @@ public class AutoSlayerMod {
             if (mc.currentScreen instanceof GuiChest) { handleQuestGui(); return; }
             questGuiTicks--;
         }
-        if (sellGuiTicks > 0) {   // auto sell: the sell menu is open (or we are waiting for it to open)
+        if (sellGuiTicks > 0) {
             if (mc.currentScreen instanceof GuiChest) { handleSellGui(); return; }
             if (--sellGuiTicks <= 0) endSellWaiting();
         }
@@ -531,7 +577,6 @@ public class AutoSlayerMod {
         }
         if (mc.currentScreen != null) {
             release();
-            // a stray menu (pause menu, beacon, anvil, inventory) must never freeze the bot for good
             boolean yours = mc.currentScreen instanceof GuiChest || mc.currentScreen instanceof GuiChat
                     || mc.currentScreen instanceof GuiIngameMenu || mc.currentScreen instanceof GuiInventory;
             if (!yours && ++strayGuiTicks > 60) { strayGuiTicks = 0; mc.displayGuiScreen(null); }
@@ -550,7 +595,6 @@ public class AutoSlayerMod {
         if (aotvDelay > 0) aotvDelay--;
         if (itemUseDelay > 0) itemUseDelay--;
         if (potionDelay > 0) potionDelay--;
-        if (swapSwordDelay > 0) swapSwordDelay--;
         // Restore the previously held hotbar slot 2 ticks after a utility item was used, so the
         // server's held-item-change packet can't overtake the use packet and fire the wrong item.
         if (pendingRestoreTicks > 0) {
@@ -562,6 +606,12 @@ public class AutoSlayerMod {
         }
         tickCounter++;
         if (tickCounter % 600 == 0) abilityCache.clear();
+        if (tickCounter % 100 == 0 && !wallSkipMap.isEmpty()) {
+            java.util.Iterator<Map.Entry<Integer, Long>> it = wallSkipMap.entrySet().iterator();
+            while (it.hasNext()) {
+                if (it.next().getValue() <= tickCounter) it.remove();
+            }
+        }
         if (tickCounter % 20 == 0) {
             refreshMinibossCache();
             if (tickCounter % 40 == 0 && !dungeonMode) syncQuestFromScoreboard();
@@ -617,6 +667,11 @@ public class AutoSlayerMod {
             bossMode = boss != null;
             minibossMode = mini;   // a real boss is never a mini-boss; a mini-boss gets its own learned strategy
             if (!bossMode) {       // fight over: drop any dodge or panic left from it
+                voidgloomHitsPhase = false;   // a stale Hits flag made normal Endermen burn Soulcry and skip Ice Spray
+                laserUntilTick = -1;
+                activeHead = null;
+                headLookTicks = 0;
+                ignoredHeads.clear();
                 escapeTicks = 0;
                 panicTicks = 0;
                 counterTicks = 0;
@@ -652,9 +707,13 @@ public class AutoSlayerMod {
                 goalCell = -1;
                 goalTicks = 0;
                 Arrays.fill(fightCellDmg, 0);
-                Arrays.fill(fightPhaseDmg, 0);
                 Arrays.fill(dmgHist, 0);
                 questCompleteSeen = false;
+                voidgloomHitsPhase = false;
+                laserUntilTick = -1;
+                activeHead = null;
+                headLookTicks = 0;
+                ignoredHeads.clear();
                 lastPredictTick = -1000;
                 lastTankTick = -1000;
                 wandDelay = 0;   // open the fight with everything off cooldown
@@ -698,13 +757,21 @@ public class AutoSlayerMod {
         // Priority: pick up the Yang Glyph / beacon thrown by the boss before it explodes.
         // Runs during any real boss fight OR anytime Enderman slayer (type == 3) is active,
         // so it still catches beacons even if the server's boss nametag format didn't trigger bossMode.
-        if (pickBeacons && !dungeonMode && ((bossMode && !minibossMode) || type == 3)) {
-            BlockPos beacon = findBossBeacon(boss != null ? boss : mc.thePlayer, bossMode && !minibossMode);
+        // During a laser phase the bot must run away from the boss, never toward a beacon beside it.
+        boolean laserActive = tickCounter < laserUntilTick;
+        if (pickBeacons && !dungeonMode && !laserActive && ((bossMode && !minibossMode) || type == 3)) {
+            boolean realBoss = bossMode && !minibossMode;
+            BlockPos beacon = null;
+            // In a real boss fight scan every tick; while only farming Endermen scan every 5 ticks (lighter on PojavLauncher)
+            if (realBoss || activeBeacon != null || tickCounter - beaconIdleScanTick >= 5) {
+                if (!realBoss) beaconIdleScanTick = tickCounter;
+                beacon = findBossBeacon(boss != null ? boss : mc.thePlayer, realBoss);
+            }
             if (beacon != null) {
                 goToBeacon(beacon);
                 return;
             }
-        } else {
+        } else if (!laserActive) {
             activeBeacon = null;
         }
 
@@ -770,7 +837,7 @@ public class AutoSlayerMod {
         }
 
         if (!bossMode && sellDue() && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) > 0.5F
-                && nearestMob(mc.thePlayer, 4.5) == null) {   // inventory full and nothing is hitting us: sell now
+                && nearestMob(mc.thePlayer, 4.5) == null) {
             startSell();
             return;
         }
@@ -987,7 +1054,7 @@ public class AutoSlayerMod {
     /** Nearest mob of the right kind. In dungeons, weaker mobs count as closer so they die first (fewer attackers). */
     private EntityLivingBase nearestMob(Entity from, double range) {
         EntityLivingBase best = null;
-        double bestScore = range;
+        double bestScore = range + 30.0;
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (en == mc.thePlayer || !(en instanceof EntityLivingBase) || en.isDead || ((EntityLivingBase) en).getHealth() <= 0) continue;
             if (dungeonMode) {
@@ -998,14 +1065,22 @@ public class AutoSlayerMod {
             }
             if (Math.abs(en.posY - mc.thePlayer.posY) > 6) continue;
             if (!bossMode && en == ignored && ignoreTicks > 0) continue; // skip mobs we can't reach
+            Long skipUntil = wallSkipMap.get(en.getEntityId());
+            if (!bossMode && skipUntil != null && skipUntil > tickCounter) continue; // skip mobs recently blocked by walls
             if (petCache.contains(en.getEntityId()) || foreignCache.contains(en.getEntityId())) continue; // pets and other players' bosses
             double d = from.getDistanceToEntity(en);
             if (d >= range) continue;
             EntityLivingBase lv = (EntityLivingBase) en;
+            boolean los = !skipWalledMobs || hasLineOfSight(lv);
+            if (!bossMode && !dungeonMode && skipWalledMobs && !los && d > 7.5) {
+                continue; // ignore mobs far away behind solid walls so bot never rams into walls
+            }
             double score = d;
+            if (!los) score += dungeonMode ? 12.0 : 24.0; // strongly prefer mobs in clear line of sight
             if (dungeonMode && !bossMode) {
                 double rushFactor = Math.max(0.45, 0.72 - 0.04 * Math.min(6, dungeonRuns + dungeonRushBonus));
                 score = d * (rushFactor + 0.25 * Math.min(1F, lv.getHealth() / Math.max(1F, lv.getMaxHealth())));
+                if (!los) score += 12.0;
                 if (dungeonMiniCache.contains(en.getEntityId())) score *= 0.30;      // melt Shadow Assassins / Lost Adventurers first
                 else if (starredCache.contains(en.getEntityId())) score *= 0.40;     // prioritize starred mobs to clear rooms & unlock doors
                 if (isNearDungeonDanger(en.posX, en.posZ) && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < 0.65F) {
@@ -1028,6 +1103,7 @@ public class AutoSlayerMod {
                 try {
                     mana = Integer.parseInt(mm.group(1).replace(",", ""));
                     maxMana = Integer.parseInt(mm.group(2).replace(",", ""));
+                    manaSeenTick = tickCounter;
                 } catch (NumberFormatException ignored) { }
             }
             return;
@@ -1035,12 +1111,59 @@ public class AutoSlayerMod {
         String msg = StringUtils.stripControlCodes(e.message.getUnformattedText());
         chatLog.add(msg);
         while (chatLog.size() > 40) chatLog.removeFirst();
-        if (sellGuiTicks > 0 && !sellOpened && !PLAYER_CHAT.matcher(msg).find() && msg.toLowerCase().contains("cookie")) {
-            autoSell = false;   // the server refused the sell menu because there is no active Booster Cookie
-            sellGuiTicks = 0;
-            say("Auto sell OFF: the server says you need a Booster Cookie");
+        boolean isPlayerMsg = PLAYER_CHAT.matcher(msg).find();
+        String lowAll = msg.toLowerCase();
+        // Safety pause on PM, player mentioning your name, or server kick/limbo
+        if (enabled && safetyPauseOnChat && mc.thePlayer != null) {
+            String myName = mc.thePlayer.getName().toLowerCase();
+            if (msg.startsWith("From ")) {
+                stopBot("PM received: " + msg);
+                return;
+            }
+            if (isPlayerMsg && !lowAll.contains(myName + ":") && lowAll.contains(myName)) {
+                stopBot("Name mentioned in chat: " + msg);
+                return;
+            }
+            if (!isPlayerMsg && (lowAll.contains("spawned in limbo") || lowAll.contains("a kick occurred")
+                    || lowAll.contains("you were kicked"))) {
+                stopBot("Limbo/Kick detected: " + msg);
+                return;
+            }
         }
-        if (dungeonMode && !PLAYER_CHAT.matcher(msg).find()) {
+        // Learn item cooldowns & fix failed heal cooldown
+        if (!isPlayerMsg && tickCounter - lastUsedTick <= 20 && !lastUsedItem.isEmpty()) {
+            if (lowAll.contains("not enough mana")) {
+                if (containsIgnoreCase(lastUsedItem, healItem)) {
+                    healDelay = 0;                       // the heal did not fire: allow another try...
+                    healNoManaUntil = tickCounter + 30;  // ...but use the backup potion until mana is back
+                    healFailMana = mana;
+                    healFailTick = tickCounter;
+                }
+            } else if (lowAll.contains("cooldown")) {
+                Matcher cm = COOLDOWN_PATTERN.matcher(msg);
+                int sec = 0;
+                if (cm.find()) {
+                    try { sec = Integer.parseInt(cm.group(1)); } catch (NumberFormatException ignored) { }
+                }
+                int cdTicks = sec > 0 ? sec * 20 : 20;
+                if (containsIgnoreCase(lastUsedItem, healItem)) {
+                    healDelay = sec > 0 ? cdTicks : 0;
+                    if (sec >= 2 && sec <= 30) healDelayTicks = Math.max(healDelayTicks, cdTicks);
+                } else if (containsIgnoreCase(lastUsedItem, fireWand)) {
+                    wandDelay = cdTicks;
+                    if (sec >= 1 && sec <= 30) wandCooldown = Math.max(wandCooldown, cdTicks);
+                } else if (containsIgnoreCase(lastUsedItem, iceWand)) {
+                    iceDelay = cdTicks;
+                    if (sec >= 1 && sec <= 30) iceCooldown = Math.max(iceCooldown, cdTicks);
+                } else if (containsIgnoreCase(lastUsedItem, orbItem)) {
+                    orbDelay = cdTicks;
+                    if (sec >= 5 && sec <= 120) orbCooldown = Math.max(orbCooldown, cdTicks);
+                } else if (containsIgnoreCase(lastUsedItem, aotvItem)) {
+                    aotvDelay = cdTicks;
+                }
+            }
+        }
+        if (dungeonMode && !isPlayerMsg) {
             if (msg.contains(runEndText)) {
                 runFinished = true;
             }
@@ -1052,7 +1175,7 @@ public class AutoSlayerMod {
                 }
             }
         }
-        String up = PLAYER_CHAT.matcher(msg).find() ? "" : msg.toUpperCase(); // other players' chat never changes the quest state
+        String up = isPlayerMsg ? "" : msg.toUpperCase(); // other players' chat never changes the quest state
         boolean slayerMsg = up.contains("SLAYER") || up.contains(BOSS_NAMES[type].toUpperCase());
         if (slayerMsg && up.contains("QUEST") && up.contains("STARTED")) {   // SLAYER QUEST STARTED: Revenant Horror IV
             int t = romanTier(up);
@@ -1061,6 +1184,11 @@ public class AutoSlayerMod {
             questRequested = false;
             questAttempts = 0;
             questGuiTicks = 0;
+        }
+        if (sellGuiTicks > 0 && !sellOpened && !isPlayerMsg && lowAll.contains("cookie")) {
+            autoSell = false;
+            sellGuiTicks = 0;
+            say("Auto sell OFF: the server says you need a Booster Cookie");
         }
         if (slayerMsg && up.contains("QUEST") && up.contains("COMPLETE")) {
             questCompleteSeen = true;
@@ -1072,7 +1200,7 @@ public class AutoSlayerMod {
             questActive = false;    // died to the boss: the quest failed, retake the SAME tier
             questRequested = false;
         }
-        if (bossMode && (msg.startsWith("[BOSS]") || !PLAYER_CHAT.matcher(msg).find())) {
+        if (bossMode && (msg.startsWith("[BOSS]") || !isPlayerMsg)) {
             String key = norm(msg);
             if (!key.isEmpty()) signal("CHAT:" + key);
         }
@@ -1103,7 +1231,6 @@ public class AutoSlayerMod {
             dungeonRunStartMs = 0L;
             String speedMsg = "";
             if (elapsedMs > 0L) {
-                lastDungeonRunMs = elapsedMs;
                 if (bestDungeonRunMs == 0L || elapsedMs < bestDungeonRunMs) {
                     bestDungeonRunMs = elapsedMs;
                     speedMsg = " (NEW BEST " + (elapsedMs / 1000L) + "s!)";
@@ -1143,7 +1270,7 @@ public class AutoSlayerMod {
             say("Joining " + FLOORS[floorIdx]);
             String cmd = joinCommand.contains("%") ? String.format(joinCommand, FLOORS[floorIdx]) : joinCommand;
             mc.thePlayer.sendChatMessage(cmd);
-            joinWorld = mc.theWorld;   // the run only starts after we have really left this world
+            joinWorld = mc.theWorld;
             dungeonDelay = 400; // wait up to 20 seconds for the dungeon to load
             return true;
         }
@@ -1196,6 +1323,7 @@ public class AutoSlayerMod {
             }
             return true;
         }
+        if (flat > 1.5) mc.thePlayer.rotationYaw = steerAroundWall(mc.thePlayer.rotationYaw);
         boolean wantMove = flat > 1.5 && groundAhead(mc.thePlayer.rotationYaw, 1.2, 4);
         press(mc.gameSettings.keyBindForward, wantMove);
         press(mc.gameSettings.keyBindSprint, wantMove);
@@ -1392,6 +1520,7 @@ public class AutoSlayerMod {
         mc.thePlayer.rotationYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90F;
         mc.thePlayer.rotationPitch = (float) -Math.toDegrees(Math.atan2(dy, flat));
         boolean needMove = flat > 0.5 || Math.abs(target.posY - mc.thePlayer.posY) > 1.0;
+        if (needMove) mc.thePlayer.rotationYaw = steerAroundWall(mc.thePlayer.rotationYaw);
         boolean wantMove = needMove && groundAhead(mc.thePlayer.rotationYaw, 1.2, 4);
         press(mc.gameSettings.keyBindForward, wantMove);
         press(mc.gameSettings.keyBindSprint, wantMove);
@@ -1416,7 +1545,8 @@ public class AutoSlayerMod {
         }
 
         if (aotvDelay == 0 && dist > aotvDistance && findSlot(aotvItem) >= 0
-                && groundAhead(mc.thePlayer.rotationYaw, Math.min(11.0, flat), 10)) {
+                && groundAhead(mc.thePlayer.rotationYaw, Math.min(11.0, flat), 10)
+                && wallAvoidTicks == 0 && canTeleportClear(mc.thePlayer.rotationYaw, mc.thePlayer.rotationPitch, 5.5)) {
             if (aotvAimed) {
                 useItem(aotvItem);
                 aotvAimed = false;
@@ -1575,56 +1705,6 @@ public class AutoSlayerMod {
         return true;
     }
 
-    /** Was the boss really killed, or did it just go out of range, despawn or change world? */
-    private boolean fightLooksWon() {
-        if (dungeonMode || questCompleteSeen) return true;
-        EntityLivingBase b = lastSeenBoss;
-        if (b == null) return true;
-        if (b.worldObj != mc.theWorld) return false;       // we changed world
-        return b.getHealth() <= 0 || lastBossFrac <= 0.08;
-    }
-
-    // ---- State: the slayer type, tier and dungeon floor survive a game restart ----
-
-    private void saveState() {
-        try {
-            Properties pr = new Properties();
-            pr.setProperty("type", String.valueOf(type));
-            pr.setProperty("questTier", String.valueOf(questTier));
-            pr.setProperty("floor", String.valueOf(floorIdx));
-            File f = new File(mc.mcDataDir, "config/autoslayer/state.properties");
-            f.getParentFile().mkdirs();
-            FileOutputStream out = new FileOutputStream(f);
-            pr.store(out, "AutoSlayer remembered choices");
-            out.close();
-        } catch (Exception ignored) { }
-    }
-
-    private void loadState() {
-        try {
-            File f = new File(mc.mcDataDir, "config/autoslayer/state.properties");
-            if (!f.exists()) return;
-            Properties pr = new Properties();
-            FileInputStream in = new FileInputStream(f);
-            pr.load(in);
-            in.close();
-            int t = Integer.parseInt(pr.getProperty("type", "0"));
-            if (t >= 0 && t < MOBS.length) type = t;
-            int q = Integer.parseInt(pr.getProperty("questTier", String.valueOf(questTier)));
-            if (q >= 1 && q <= 5) questTier = q;
-            int fl = Integer.parseInt(pr.getProperty("floor", "0"));
-            if (fl >= 0 && fl < FLOORS.length) floorIdx = fl;
-        } catch (Exception ignored) { }
-    }
-
-    /** A new session starts every time the bot is switched on: the stop limits and the HUD stats count from here. */
-    private void startSession() {
-        sessionStart = System.currentTimeMillis();
-        sessionKills = 0;
-        sessionDeaths = 0;
-        sessionFightTicks = 0;
-    }
-
     private void closeChestGui() {
         guiOpenTicks = 0;
         closeGuiDelay = 0;
@@ -1667,13 +1747,14 @@ public class AutoSlayerMod {
                 : (dungeonMode && dungeonAutoStart && !dungeonStarted) ? "Starting dungeon"
                 : activeBeacon != null ? "Picking beacon"
                 : activeKey != null ? "Picking key"
-                : escapeTicks > 0 ? "Dodging" : counterTicks > 0 ? "Counter-attack"
-                : bossMode ? "Boss fight" : "Farming";
+                : tickCounter < laserUntilTick ? "LASER PHASE" : escapeTicks > 0 ? "Dodging" : counterTicks > 0 ? "Counter-attack"
+                : bossMode ? (voidgloomHitsPhase ? "Boss (HITS)" : "Boss fight") : "Farming";
         String what = dungeonMode ? "Dungeon " + FLOORS[floorIdx] : NAMES[type];
         mc.fontRendererObj.drawStringWithShadow("AutoSlayer ON: " + what + " | " + state, HUD_X, HUD_Y, 0x55FF55);
         String healStatus = healDelay == 0 ? "READY" : ((healDelay + 19) / 20) + "s";
         mc.fontRendererObj.drawStringWithShadow("Heal: " + healStatus + " (at " + Math.round(healBelow * 100)
-                + "%) | hit every " + ATTACK_DELAYS[delayIdx] + " ticks", HUD_X, HUD_Y + 10, healDelay == 0 ? 0x55FF55 : 0xFFFF55);
+                + "%) | hit every " + ATTACK_DELAYS[delayIdx] + " ticks"
+                + (mana >= 0 && maxMana > 0 ? " | mana " + mana + "/" + maxMana : ""), HUD_X, HUD_Y + 10, healDelay == 0 ? 0x55FF55 : 0xFFFF55);
         if (bossMode) {
             StringBuilder learned = new StringBuilder();
             for (int b = 1; b <= 19; b++) if (hitCounts[b] >= LEARN_MIN_HITS) learned.append(b * 5).append("% ");
@@ -1704,7 +1785,7 @@ public class AutoSlayerMod {
         if (died) postMortem();
         if (!died && ticks < 100) return; // too short to learn from
 
-        if (died) { deaths++; if (!dungeonMode) { consecutiveDeaths++; sessionDeaths++; } } else { bossKills++; consecutiveDeaths = 0; } // dungeon deaths are already counted in recordDungeonMistake
+        if (died) { deaths++; if (!dungeonMode) { consecutiveDeaths++; sessionDeaths++; } } else { bossKills++; consecutiveDeaths = 0; }
         totalFightTicks += ticks;
         if (!died) {
             sessionKills++;
@@ -1722,16 +1803,8 @@ public class AutoSlayerMod {
             note = "heal later";
         }
         if (!died) {
-            fightTime[delayIdx] = ticks;
-            int best = -1;
-            for (int i = 0; i < fightTime.length; i++) {
-                if (fightTime[i] == 0) { best = i; break; } // try every speed once first
-            }
-            if (best < 0) {
-                best = 0;
-                for (int i = 1; i < fightTime.length; i++) if (fightTime[i] < fightTime[best]) best = i;
-            }
-            delayIdx = best;
+            fightTime[0] = ticks;
+            delayIdx = 0; // fixed 1-tick base speed (no noisy speed switching)
         }
         saveLearning();
         say((died ? "Died" : "Boss done in " + ticks / 20 + "s") + ", heal at " + Math.round(healBelow * 100)
@@ -2049,7 +2122,7 @@ public class AutoSlayerMod {
     private BlockPos findBossBeacon(EntityLivingBase anchor, boolean deep) {
         if (activeBeacon != null) {
             if (!isBeaconStillPresent(activeBeacon)) {
-                say("Beacon picked up!");
+                if (tickCounter - lastBeaconSayTick > 40) { lastBeaconSayTick = tickCounter; say("Beacon picked up!"); }
                 activeBeacon = null;
                 beaconTicks = 0;
                 beaconStuckTicks = 0;
@@ -2074,7 +2147,7 @@ public class AutoSlayerMod {
             double anchorDist = anchor.getDistance(bx, by, bz);
             double playerDist = mc.thePlayer.getDistance(bx, by, bz);
             if (anchorDist > 32.0 && playerDist > 32.0) continue;
-            if (!deep && playerDist > 10.0) continue;   // no boss: only a beacon right next to us counts
+            if (!deep && playerDist > 10.0) continue;
             if (playerDist < bestDist) {
                 bestDist = playerDist;
                 best = pos;
@@ -2095,15 +2168,15 @@ public class AutoSlayerMod {
                 }
             }
         }
-        // 3. Block scan (only during a real boss fight, smaller area, every 5 ticks: it is the heaviest loop in the mod)
-        if (deep && best == null && tickCounter - beaconScanTick >= 5) {
+        // 3. Reliable block scan every 3 ticks around the anchor (boss or player)
+        if (deep && best == null && tickCounter - beaconScanTick >= 3) {
             beaconScanTick = tickCounter;
             int cx = (int) Math.floor(anchor.posX);
             int cy = (int) Math.floor(anchor.posY);
             int cz = (int) Math.floor(anchor.posZ);
-            for (int x = cx - 14; x <= cx + 14; x++) {
-                for (int y = cy - 5; y <= cy + 5; y++) {
-                    for (int z = cz - 14; z <= cz + 14; z++) {
+            for (int x = cx - 22; x <= cx + 22; x++) {
+                for (int y = cy - 7; y <= cy + 7; y++) {
+                    for (int z = cz - 22; z <= cz + 22; z++) {
                         BlockPos pos = new BlockPos(x, y, z);
                         if (mc.theWorld.getBlockState(pos).getBlock() != Blocks.beacon) continue;
                         if (ignoredBeacons.contains(pos)) continue;
@@ -2121,7 +2194,7 @@ public class AutoSlayerMod {
             beaconTicks = 0;
             beaconStuckTicks = 0;
             aotvAimed = false;
-            say("Beacon detected at " + best.getX() + "," + best.getY() + "," + best.getZ() + "! Going to pick it up");
+            if (tickCounter - lastBeaconSayTick > 40) { lastBeaconSayTick = tickCounter; say("Beacon detected at " + best.getX() + "," + best.getY() + "," + best.getZ() + "! Going to pick it up"); }
         }
         return activeBeacon;
     }
@@ -2149,6 +2222,7 @@ public class AutoSlayerMod {
             beaconClickDelay = 10;
         }
         boolean needMove = flat > 0.35 || Math.abs(pos.getY() - mc.thePlayer.posY) > 1.0;
+        if (needMove) mc.thePlayer.rotationYaw = steerAroundWall(mc.thePlayer.rotationYaw);
         boolean wantMove = needMove && groundAhead(mc.thePlayer.rotationYaw, 1.2, 4);
         boolean above = pos.getY() - mc.thePlayer.posY > 0.5;
         press(mc.gameSettings.keyBindForward, wantMove);
@@ -2175,7 +2249,8 @@ public class AutoSlayerMod {
 
         // Teleport toward a far beacon using AOTV if safe ground is ahead
         if (aotvDelay == 0 && dist > aotvDistance && findSlot(aotvItem) >= 0
-                && groundAhead(mc.thePlayer.rotationYaw, Math.min(11.0, flat), 10)) {
+                && groundAhead(mc.thePlayer.rotationYaw, Math.min(11.0, flat), 10)
+                && wallAvoidTicks == 0 && canTeleportClear(mc.thePlayer.rotationYaw, mc.thePlayer.rotationPitch, 5.5)) {
             if (aotvAimed) {
                 useItem(aotvItem);
                 aotvAimed = false;
@@ -2191,9 +2266,13 @@ public class AutoSlayerMod {
 
     private void fight(EntityLivingBase t) {
         int slot = findSword();
-        if (slot >= 0) {
+        if (slot >= 0 && pendingRestoreTicks == 0) {
             mc.thePlayer.inventory.currentItem = slot;
-            trySwapBackupSword();
+        }
+        // T3/T4 Voidgloom Nukekubi Fixation: briefly glance at floating skull heads to break them
+        if (lookAtHeads && bossMode && !minibossMode && type == 3 && questTier >= 3 && !voidgloomHitsPhase
+                && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) >= 0.45F) {
+            if (handleNukekubiHeads(t)) return;
         }
 
         // Aim at the middle of the mob's body (Endermen are tall)
@@ -2220,11 +2299,11 @@ public class AutoSlayerMod {
             backUp = ready && goalCell / 8 == 1 && reach < 1.3;
         }
         boolean wantMove = reach > hold;
-        if (wantMove && isWallAhead(mc.thePlayer.rotationYaw, 1.1)) {
-            float clearYaw = findClearYaw(mc.thePlayer.rotationYaw);
-            if (!Float.isNaN(clearYaw)) {
-                mc.thePlayer.rotationYaw = clearYaw;
-            }
+        boolean targetVisible = hasLineOfSight(t);
+        if (wantMove && (reach > 3.2 || !targetVisible)) {
+            mc.thePlayer.rotationYaw = steerAroundWall(mc.thePlayer.rotationYaw);
+        } else {
+            wallAvoidTicks = 0;
         }
         if (!groundAhead(mc.thePlayer.rotationYaw, 1.2, 4)) wantMove = false; // don't walk off the edge
         boolean above = bb.minY - mc.thePlayer.posY > 0.5;
@@ -2272,17 +2351,19 @@ public class AutoSlayerMod {
             inFight = false;       // not a real fight, so nothing is learned from it
             stuckTicks = 0;
         }
-        if (!bossMode && stuckTicks > 35) {
-            ignored = t;       // skip unreachable mob quickly so farming never stalls
+        if (!bossMode && stuckTicks > (targetVisible ? 30 : 18)) {
+            ignored = t;       // skip wall-blocked or unreachable mob fast
             ignoreTicks = 120;
+            wallSkipMap.put(t.getEntityId(), tickCounter + 240L);
+            wallAvoidTicks = 0;
             stuckTicks = 0;
         }
 
-        if (attackDelay == 0 && reach <= 3.3) {
+        if (attackDelay == 0 && reach <= 3.3 && pendingRestoreTicks == 0) {
             mc.thePlayer.swingItem();
             mc.playerController.attackEntity(mc.thePlayer, t);
             // Max speed on normal mobs; on the boss add 0-1 ticks of human-like jitter to the rhythm
-            attackDelay = (!bossMode || counterTicks > 0) ? 1 : ATTACK_DELAYS[delayIdx] + (int) (Math.random() * 2);
+            attackDelay = (!bossMode || counterTicks > 0 || voidgloomHitsPhase) ? 1 : ATTACK_DELAYS[delayIdx];
             if (bossMode) {
                 attackCount++;
                 // 1.8-style blocking: every 3rd swing, raise the sword to reduce incoming damage.
@@ -2290,7 +2371,8 @@ public class AutoSlayerMod {
                 if (attackCount % 3 == 0 && reach <= 3.2 && slot >= 0
                         && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) > 0.45F) {
                     ItemStack weapon = mc.thePlayer.inventory.getStackInSlot(slot);
-                    if (weapon != null && weapon.getItem() instanceof ItemSword && !hasAbility(weapon, RIGHT_CLICK_TEXT)) {
+                    // hasRightClickText also sees teleport abilities, which hasAbility hides: those must never be right-clicked
+                    if (weapon != null && weapon.getItem() instanceof ItemSword && !hasRightClickText(weapon)) {
                         mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, weapon);
                     }
                 }
@@ -2300,7 +2382,8 @@ public class AutoSlayerMod {
 
         // Travel: teleport toward a far target. Aim for one tick first so the server has the right angle.
         if (aotvDelay == 0 && reach > aotvDistance && findSlot(aotvItem) >= 0
-                && groundAhead(mc.thePlayer.rotationYaw, 11.0, 10)) {
+                && groundAhead(mc.thePlayer.rotationYaw, 11.0, 10)
+                && wallAvoidTicks == 0 && canTeleportClear(mc.thePlayer.rotationYaw, mc.thePlayer.rotationPitch, 5.5)) {
             if (aotvAimed) {
                 useItem(aotvItem);
                 aotvAimed = false;
@@ -2323,7 +2406,12 @@ public class AutoSlayerMod {
         // On normal mobs, only use AoE (Fire Veil) & sword ability so we don't waste time swapping to Ice Spray / Orb.
         if (itemUseDelay == 0) {
             boolean useHeavy = bossMode || (dungeonMode && dungeonMiniCache.contains(t.getEntityId()));
-            if (useHeavy && iceDelay == 0 && manaOk() && reach <= 8.0 && findSlot(iceWand) >= 0) {
+            if (voidgloomHitsPhase && manaOk() && slot >= 0 && swordDelay == 0 && reach <= SWORD_ABILITY_RANGE
+                    && hasAbility(mc.thePlayer.inventory.getStackInSlot(slot), RIGHT_CLICK_TEXT)) {
+                swordDelay = SWORD_ABILITY_COOLDOWN;
+                useSlot(slot); // activate Katana Soulcry for Ferocity during Hits phase
+                itemUseDelay = 2;
+            } else if (!voidgloomHitsPhase && useHeavy && iceDelay == 0 && manaOk() && reach <= 8.0 && findSlot(iceWand) >= 0) {
                 iceDelay = iceCooldown;
                 useItem(iceWand);
                 itemUseDelay = 2;
@@ -2473,7 +2561,7 @@ public class AutoSlayerMod {
         if (currentThreat >= 0.92 && hpFrac < 0.75F && escapeTicks == 0 && panicTicks == 0 && tickCounter - lastTelegraphDodge > 120) {
             lastTelegraphDodge = tickCounter;
             predictedAttack("High threat (" + Math.round(currentThreat * 100) + "%)");
-            if (escapeTicks > 25) escapeTicks = 25; // keep threat dodges snappy so DPS stays high
+            if (tickCounter >= laserUntilTick && escapeTicks > 25) escapeTicks = 25; // keep threat dodges snappy without cutting laser phase
         }
     }
 
@@ -2517,9 +2605,15 @@ public class AutoSlayerMod {
                 }
             }
             if (en == boss) continue;
+            if (!hasLetter(raw)) continue; // ignore damage-number holograms
             String t = norm(raw);
             if (!t.isEmpty()) set.add(t);
         }
+        boolean hits = false;
+        for (String s : set) {
+            if (HITS_PATTERN.matcher(s).find()) { hits = true; break; }   // "Hits" and the last "Hit"
+        }
+        voidgloomHitsPhase = (type == 3 && !minibossMode && hits);
         tagFrac = frac;
         tagHp = currentHp;
         tagMaxHp = maximumHp;
@@ -2533,8 +2627,17 @@ public class AutoSlayerMod {
     }
 
     /** Text without numbers, so "HP 5M/6M" and "HP 4M/6M" look the same. */
+    private static boolean hasLetter(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
+        }
+        return false;
+    }
+
     private String norm(String t) {
-        t = t.replaceAll("[0-9.,/%:|]", "").trim();
+        t = NORM_PATTERN.matcher(t).replaceAll("").trim();
         return t.length() > 60 ? t.substring(0, 60) : t;
     }
 
@@ -2556,16 +2659,14 @@ public class AutoSlayerMod {
         // T3/T4 Voidgloom Seraph Laser Phase (Broken Heart Radiation) triggers at 66% and 33% HP:
         // retreat and heal immediately so the spinning lasers don't 1-shot you in melee range.
         if (type == 3 && !minibossMode && questTier >= 3) {
+            // Two separate checks (not else-if): if the HP reading jumps past both lines at once, both are caught.
             if (!laser66Done && lastBossFrac > 0.68 && f <= 0.68) {
                 laser66Done = true;
-                escapeTicks = 150; // ~7.5 seconds to outlast the laser spin
-                if (healDelay == 0) heal();
-                say("Voidgloom 66% Laser Phase! Dodging");
-            } else if (!laser33Done && lastBossFrac > 0.35 && f <= 0.35) {
+                startLaserPhase("66%");
+            }
+            if (!laser33Done && lastBossFrac > 0.35 && f <= 0.35) {
                 laser33Done = true;
-                escapeTicks = 150;
-                if (healDelay == 0) heal();
-                say("Voidgloom 33% Laser Phase! Dodging");
+                startLaserPhase("33%");
             }
         }
         for (int th : BOSS_ESCAPE_PERCENT) tryEscape(th, f);
@@ -2573,6 +2674,55 @@ public class AutoSlayerMod {
             if (hitCounts[b] >= LEARN_MIN_HITS) tryEscape(b * 5 + LEARN_LEAD + caution, f); // learned spots
         }
         lastBossFrac = f;
+    }
+
+    /** Voidgloom laser phase: run for a long time, heal on the way, and keep other logic from cutting the run short. */
+    private void startLaserPhase(String which) {
+        int ticks = Math.max(60, laserRetreatTicks);
+        escapeTicks = Math.max(escapeTicks, ticks);
+        laserUntilTick = tickCounter + ticks;
+        float frac = mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth());
+        if (healDelay == 0 && frac < 0.95F) { heal(); itemUseDelay = 2; }
+        say("Voidgloom " + which + " Laser Phase! Dodging");
+    }
+
+    /** Looks briefly at nearby Voidgloom Nukekubi floating heads (ArmorStands wearing a skull) to break them. */
+    private boolean handleNukekubiHeads(EntityLivingBase boss) {
+        if (activeHead != null) {
+            if (activeHead.isDead || activeHead.worldObj != mc.theWorld || headLookTicks <= 0) {
+                if (activeHead != null && !activeHead.isDead) ignoredHeads.add(activeHead.getEntityId());
+                activeHead = null;
+                headLookTicks = 0;
+            } else {
+                headLookTicks--;
+                Vec3 eyes = mc.thePlayer.getPositionEyes(1.0F);
+                double dx = activeHead.posX - eyes.xCoord;
+                double dy = (activeHead.posY + 1.5) - eyes.yCoord;
+                double dz = activeHead.posZ - eyes.zCoord;
+                double flat = Math.sqrt(dx * dx + dz * dz);
+                mc.thePlayer.rotationYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90F;
+                mc.thePlayer.rotationPitch = (float) -Math.toDegrees(Math.atan2(dy, flat));
+                return true;
+            }
+        }
+        if (tickCounter % 5 != 0) return false;
+        Entity best = null;
+        double bestDist = 16.0;
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityArmorStand) || en.isDead || en.hasCustomName()) continue;
+            if (ignoredHeads.contains(en.getEntityId())) continue;
+            ItemStack helm = ((EntityArmorStand) en).getEquipmentInSlot(4);
+            if (helm == null || !(helm.getItem() instanceof ItemSkull)) continue;
+            if (en.getDistanceToEntity(boss) > 18.0) continue;
+            double d = mc.thePlayer.getDistanceToEntity(en);
+            if (d < bestDist) { bestDist = d; best = en; }
+        }
+        if (best != null) {
+            activeHead = best;
+            headLookTicks = 8; // 0.4s glance to break the Nukekubi head
+            return true;
+        }
+        return false;
     }
 
     /** An attack is expected soon: tank it if your health is high enough, otherwise heal and run. */
@@ -2587,7 +2737,7 @@ public class AutoSlayerMod {
             }
             return;
         }
-        escapeTicks = ESCAPE_TICKS + escapeExtra;
+        escapeTicks = Math.max(escapeTicks, ESCAPE_TICKS + escapeExtra);   // never shorten a longer run (laser phase)
         if (healDelay == 0) heal();
         say(why + ", dodging");
     }
@@ -2631,7 +2781,7 @@ public class AutoSlayerMod {
 
     /** Roman numeral at the end of a boss/quest name: "Revenant Horror IV" -> 4. Returns -1 if none. */
     private static int romanTier(String name) {
-        Matcher m = Pattern.compile("\\b(IV|V|III|II|I)\\b").matcher(name.toUpperCase());
+        Matcher m = ROMAN_PATTERN.matcher(name.toUpperCase());
         if (!m.find()) return -1;
         String r = m.group(1);
         if (r.equals("IV")) return 4;
@@ -2700,17 +2850,20 @@ public class AutoSlayerMod {
         double rz = threat.posZ - mc.thePlayer.posZ;
         float away = (float) Math.toDegrees(Math.atan2(rz, rx)) - 90F + 180F;
         float[] turns = {0F, 40F, -40F, 80F, -80F, 130F, -130F}; // straight away first, then around walls and edges
-        for (float turn : turns) {
-            float yaw = away + turn;
-            if (groundAhead(yaw, 1.2, 4)) {
-                mc.thePlayer.rotationYaw = yaw;
-                press(mc.gameSettings.keyBindForward, true);
-                press(mc.gameSettings.keyBindSprint, true);
-                if (!mc.thePlayer.isSprinting() && !mc.thePlayer.isCollidedHorizontally) {
-                    mc.thePlayer.setSprinting(true);
+        // First pass: prefer a direction with solid ground AND no 2-block wall ahead
+        for (int pass = 0; pass < 2; pass++) {
+            for (float turn : turns) {
+                float yaw = away + turn;
+                if (groundAhead(yaw, 1.2, 4) && (pass == 1 || !isWallAhead(yaw, 1.2))) {
+                    mc.thePlayer.rotationYaw = yaw;
+                    press(mc.gameSettings.keyBindForward, true);
+                    press(mc.gameSettings.keyBindSprint, true);
+                    if (!mc.thePlayer.isSprinting() && !mc.thePlayer.isCollidedHorizontally) {
+                        mc.thePlayer.setSprinting(true);
+                    }
+                    press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
+                    return;
                 }
-                press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally);
-                return;
             }
         }
     }
@@ -2738,13 +2891,64 @@ public class AutoSlayerMod {
     }
 
 
-    /** True if a 2-block-tall solid wall blocks walking straight ahead (not a 1-block step-up). */
+    /** True if the player has a clear line of sight (no solid wall) to the target's body or head. */
+    private boolean hasLineOfSight(Entity target) {
+        if (mc.theWorld == null || mc.thePlayer == null || target == null) return true;
+        Vec3 eyes = mc.thePlayer.getPositionEyes(1.0F);
+        AxisAlignedBB bb = target.getEntityBoundingBox();
+        if (bb == null) return true;
+        double cx = (bb.minX + bb.maxX) * 0.5;
+        double cz = (bb.minZ + bb.maxZ) * 0.5;
+        double h = Math.max(0.5, bb.maxY - bb.minY);
+        Vec3 mid = new Vec3(cx, bb.minY + h * 0.55, cz);
+        if (mc.theWorld.rayTraceBlocks(eyes, mid, false, true, false) == null) return true;
+        Vec3 top = new Vec3(cx, bb.minY + h * 0.85, cz);
+        return mc.theWorld.rayTraceBlocks(eyes, top, false, true, false) == null;
+    }
+
+    /** True if a ray along (yaw, pitch) has at least minDist blocks of clear air before hitting any wall. */
+    private boolean canTeleportClear(float yaw, float pitch, double minDist) {
+        if (mc.theWorld == null || mc.thePlayer == null) return false;
+        Vec3 eyes = mc.thePlayer.getPositionEyes(1.0F);
+        double yawRad = Math.toRadians(yaw);
+        double pitchRad = Math.toRadians(pitch);
+        double cosPitch = Math.cos(pitchRad);
+        double vx = -Math.sin(yawRad) * cosPitch;
+        double vy = -Math.sin(pitchRad);
+        double vz = Math.cos(yawRad) * cosPitch;
+        Vec3 end = eyes.addVector(vx * minDist, vy * minDist, vz * minDist);
+        MovingObjectPosition hit = mc.theWorld.rayTraceBlocks(eyes, end, false, true, false);
+        return hit == null;
+    }
+
+    /** True if a solid wall, fence, low ceiling, or corner blocks walking along yaw at dist. */
     private boolean isWallAhead(double yaw, double dist) {
         double rad = Math.toRadians(yaw);
-        double x = mc.thePlayer.posX - Math.sin(rad) * dist;
-        double z = mc.thePlayer.posZ + Math.cos(rad) * dist;
+        double fx = -Math.sin(rad);
+        double fz = Math.cos(rad);
+        double rx = Math.cos(rad);
+        double rz = Math.sin(rad);
         int by = (int) Math.floor(mc.thePlayer.posY);
-        return blocksWalking(new BlockPos(x, by, z)) && blocksWalking(new BlockPos(x, by + 1, z));
+        double nearDist = Math.min(0.75, dist * 0.65);
+        // Check close nose point, target distance center, and left/right hitbox shoulders
+        if (isBlockedAt(mc.thePlayer.posX + fx * nearDist, by, mc.thePlayer.posZ + fz * nearDist)) return true;
+        if (isBlockedAt(mc.thePlayer.posX + fx * dist, by, mc.thePlayer.posZ + fz * dist)) return true;
+        double sh = 0.30;
+        if (isBlockedAt(mc.thePlayer.posX + fx * dist + rx * sh, by, mc.thePlayer.posZ + fz * dist + rz * sh)) return true;
+        return isBlockedAt(mc.thePlayer.posX + fx * dist - rx * sh, by, mc.thePlayer.posZ + fz * dist - rz * sh);
+    }
+
+    /** True if a column at (x, by, z) cannot be walked or 1-block-stepped through. */
+    private boolean isBlockedAt(double x, int by, double z) {
+        BlockPos feet = new BlockPos(x, by, z);
+        BlockPos head = new BlockPos(x, by + 1, z);
+        if (blocksWalking(head)) return true; // wall or head-height overhang
+        if (blocksWalking(feet)) {
+            Block b = mc.theWorld.getBlockState(feet).getBlock();
+            if (b instanceof BlockFence || b instanceof BlockWall) return true; // 1.5-block tall, unjumpable
+            if (blocksWalking(new BlockPos(x, by + 2, z))) return true; // 1-block step blocked by ceiling
+        }
+        return false;
     }
 
     private boolean blocksWalking(BlockPos p) {
@@ -2752,14 +2956,43 @@ public class AutoSlayerMod {
         return mc.theWorld.getBlockState(p).getBlock().getMaterial().blocksMovement();
     }
 
-    /** Looks left/right for a clear, non-void direction around a wall so we do not blindly walk into it. */
-    private float findClearYaw(float baseYaw) {
-        float[] offsets = {35F, -35F, 65F, -65F, 95F, -95F};
-        for (float off : offsets) {
-            float cand = baseYaw + off;
-            if (!isWallAhead(cand, 1.2) && groundAhead(cand, 1.2, 4)) return cand;
+    /** Persistent wall-following steering: commits to the more open side around a wall instead of jittering. */
+    private float steerAroundWall(float directYaw) {
+        boolean directBlocked = isWallAhead(directYaw, 1.25) || !groundAhead(directYaw, 1.2, 4);
+        if (!directBlocked) {
+            if (wallAvoidTicks > 0) {
+                if (!isWallAhead(directYaw, 2.2)) wallAvoidTicks = 0;
+                else wallAvoidTicks--;
+            }
+            if (wallAvoidTicks == 0) return directYaw;
         }
-        return Float.NaN;
+        if (wallAvoidTicks <= 0) {
+            // Pick the side (right +1 or left -1) that has more open space ahead
+            int rightScore = 0, leftScore = 0;
+            float[] probes = {40F, 75F, 110F};
+            for (float a : probes) {
+                if (!isWallAhead(directYaw + a, 1.3) && groundAhead(directYaw + a, 1.3, 4)) rightScore++;
+                if (!isWallAhead(directYaw + a, 2.5) && groundAhead(directYaw + a, 2.5, 4)) rightScore++;
+                if (!isWallAhead(directYaw - a, 1.3) && groundAhead(directYaw - a, 1.3, 4)) leftScore++;
+                if (!isWallAhead(directYaw - a, 2.5) && groundAhead(directYaw - a, 2.5, 4)) leftScore++;
+            }
+            wallAvoidDir = (rightScore >= leftScore) ? 1 : -1;
+            wallAvoidTicks = 14;
+        } else if (directBlocked) {
+            wallAvoidTicks = Math.max(wallAvoidTicks, 8);
+        }
+        float[] angles = {35F, 60F, 85F, 110F, 135F};
+        for (int pass = 0; pass < 2; pass++) {
+            int dir = (pass == 0) ? wallAvoidDir : -wallAvoidDir;
+            for (float a : angles) {
+                float cand = directYaw + a * dir;
+                if (!isWallAhead(cand, 1.25) && groundAhead(cand, 1.2, 4)) {
+                    wallAvoidDir = dir;
+                    return cand;
+                }
+            }
+        }
+        return directYaw;
     }
 
     /** Startup hotbar check: warns once in chat if key combat/healing/travel items are missing. */
@@ -2780,8 +3013,17 @@ public class AutoSlayerMod {
 
     private void heal() {
         healDelay = healDelayTicks; // about 7 seconds; match your wand's heal duration
-        if (useItem(healItem)) return;
-        if (useItem(healPotion)) { potionDelay = 60; return; }   // backup: splash/potion of healing
+        // The wand just failed for mana (or mana has not recovered since it failed): skip it and use the backup potion,
+        // instead of spamming the wand every few ticks while the player stays at low health.
+        boolean noMana = tickCounter < healNoManaUntil
+                || (healFailMana >= 0 && mana >= 0 && mana <= healFailMana && tickCounter - healFailTick < 200);
+        if (!noMana && useItem(healItem)) return;
+        if ((!noMana || potionDelay == 0) && useItem(healPotion)) {   // backup: splash/potion of healing
+            potionDelay = 60;
+            if (noMana) healDelay = 40;   // look at the wand again soon, mana comes back
+            return;
+        }
+        if (noMana) { healDelay = 20; return; }   // nothing to use right now: retry in 1 second, no chat spam
         say("No healing item in hotbar"); healDelay = 200;
         if (tickCounter - lastNoHealAlertTick > 600) {
             lastNoHealAlertTick = tickCounter;
@@ -2805,6 +3047,7 @@ public class AutoSlayerMod {
         enabled = false;
         dungeonMode = false;
         release();
+        flushRestore();
         say("Stopping: " + why);
         sendWebhook("**Stopped** - " + why);
     }
@@ -2817,7 +3060,7 @@ public class AutoSlayerMod {
             public void run() {
                 try {
                     HttpURLConnection c = (HttpURLConnection) new URL(target).openConnection();
-                    c.setConnectTimeout(5000);   // a dead network must never leave this thread hanging
+                    c.setConnectTimeout(5000);
                     c.setReadTimeout(5000);
                     c.setRequestMethod("POST");
                     c.setDoOutput(true);
@@ -2831,7 +3074,7 @@ public class AutoSlayerMod {
                 } catch (Exception ignored) { }
             }
         });
-        t.setDaemon(true);   // never keep the game from closing
+        t.setDaemon(true);
         t.start();
     }
 
@@ -2868,25 +3111,7 @@ public class AutoSlayerMod {
         return best;
     }
 
-    /** If the held sword is about to break, swap in a fresh sword from the main inventory. */
-    private void trySwapBackupSword() {
-        if (swapSwordDelay > 0) return;
-        ItemStack held = mc.thePlayer.getHeldItem();
-        if (held == null || !(held.getItem() instanceof ItemSword) || !held.isItemStackDamageable()) return;
-        if (held.getItemDamage() < held.getMaxDamage() - 2) return;
-        for (int i = 9; i < 36; i++) {
-            ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
-            if (s == null || !(s.getItem() instanceof ItemSword)) continue;
-            String n = StringUtils.stripControlCodes(s.getDisplayName()).toLowerCase();
-            if (containsIgnoreCase(n, healItem) || containsIgnoreCase(n, fireWand) || containsIgnoreCase(n, orbItem)
-                    || containsIgnoreCase(n, aotvItem) || containsIgnoreCase(n, iceWand)) continue;
-            // clickType 2 = swap with the given hotbar slot
-            mc.playerController.windowClick(0, i, mc.thePlayer.inventory.currentItem, 2, mc.thePlayer);
-            swapSwordDelay = 20;
-            say("Swapped to a backup sword (old one nearly broke)");
-            return;
-        }
-    }
+
 
     /** Right-clicks the hotbar item whose name contains the given text. */
     private boolean useItem(String part) {
@@ -2905,10 +3130,12 @@ public class AutoSlayerMod {
         // Do NOT switch back instantly: the held-item-change packet can overtake the use packet and
         // the item fires from the wrong slot. The old slot is restored 2 ticks later instead.
         if (previous != slot && previous >= 0 && previous < 9) {
-            pendingRestoreSlot = previous;
+            if (pendingRestoreTicks == 0) pendingRestoreSlot = previous;
             pendingRestoreTicks = 2;
         }
         String usedName = StringUtils.stripControlCodes(stack.getDisplayName());
+        lastUsedItem = usedName.toLowerCase();
+        lastUsedTick = tickCounter;
         if (debugItems && !usedName.toLowerCase().contains(aotvItem.toLowerCase())) { // AOTV fires every half second: no chat spam
             say("Used " + usedName + (mana >= 0 ? " (mana " + mana + ")" : ""));
         }
@@ -2962,11 +3189,15 @@ public class AutoSlayerMod {
         Boolean cached = abilityCache.get(key);
         if (cached != null) return cached;
         boolean found = false, teleport = false;
-        List<String> lines = s.getTooltip(mc.thePlayer, false);
-        for (String l : lines) {
-            String t = StringUtils.stripControlCodes(l).toUpperCase();
-            if (t.contains("TELEPORT")) teleport = true;
-            if (t.contains(marker)) found = true;
+        try {
+            List<String> lines = s.getTooltip(mc.thePlayer, false);
+            for (String l : lines) {
+                String t = StringUtils.stripControlCodes(l).toUpperCase();
+                if (t.contains("TELEPORT")) teleport = true;
+                if (t.contains(marker)) found = true;
+            }
+        } catch (Exception ex) {   // a broken tooltip must not feed the error counter every tick
+            found = false;
         }
         boolean result = found && !teleport;
         abilityCache.put(key, result);
@@ -2975,7 +3206,40 @@ public class AutoSlayerMod {
 
     /** True if you have enough mana left for a wand (unknown mana counts as enough). */
     private boolean manaOk() {
-        return mana < 0 || maxMana <= 0 || mana >= maxMana * MANA_RESERVE;
+        if (mana < 0 || maxMana <= 0) return true;
+        if (tickCounter - manaSeenTick > 200) return true;   // old reading: never block on stale numbers
+        float reserve = MANA_RESERVE;
+        // The heal is about to come off cooldown in a real boss fight: keep more mana back for it
+        if (bossMode && !minibossMode && healDelay <= 60) reserve = 0.35F;
+        return mana >= maxMana * reserve;
+    }
+
+    /** Puts a hotbar restore through right now (used when the bot stops, so no wand stays in your hand). */
+    private void flushRestore() {
+        if (pendingRestoreTicks > 0 && pendingRestoreSlot >= 0 && pendingRestoreSlot < 9 && mc.thePlayer != null) {
+            mc.thePlayer.inventory.currentItem = pendingRestoreSlot;
+        }
+        pendingRestoreSlot = -1;
+        pendingRestoreTicks = 0;
+    }
+
+    /** True if the item lore has a RIGHT CLICK marker at all, even a teleport one (Hyperion, Aspect of the End). */
+    private boolean hasRightClickText(ItemStack s) {
+        if (s == null) return false;
+        String key = "ANYRC|" + s.getDisplayName() + "|" + s.getItemDamage();
+        Boolean cached = abilityCache.get(key);
+        if (cached != null) return cached;
+        boolean found = false;
+        try {
+            List<String> lines = s.getTooltip(mc.thePlayer, false);
+            for (String l : lines) {
+                if (StringUtils.stripControlCodes(l).toUpperCase().contains(RIGHT_CLICK_TEXT)) { found = true; break; }
+            }
+        } catch (Exception ex) {
+            found = true;   // unknown: be safe and never right-click it
+        }
+        abilityCache.put(key, found);
+        return found;
     }
 
     private boolean hasSneakArmor() {
@@ -3047,7 +3311,6 @@ public class AutoSlayerMod {
             cellDmg[lastCell] += d;
             stateDmg[bState] += d;
             fightCellDmg[lastCell] += d;
-            fightPhaseDmg[phaseNow()] += d;
             if (escapeTicks > 0 || wasDodging) dodgeDmgTaken += d;
         }
         dmgHist[dmgIdx] = dTick;
@@ -3147,7 +3410,7 @@ public class AutoSlayerMod {
                 boolean dangerousState = stateTicks[bestState] >= 60 && (stateDmg[bestState] / stateTicks[bestState]) > avgRate * 2.2;
                 if (dangerousState && hpFrac < 0.70F && escapeTicks == 0 && panicTicks == 0) {
                     predictedAttack("Predicted dangerous " + STATES[bestState]);
-                    if (escapeTicks > 25) escapeTicks = 25;
+                    if (tickCounter >= laserUntilTick && escapeTicks > 25) escapeTicks = 25;
                 }
             }
         }
@@ -3291,7 +3554,6 @@ public class AutoSlayerMod {
         double fin = lastHp > 0 ? lastHp / max : 0;   // the killing blow landed after the last tick we watched
         if (fin > 0) {
             fightCellDmg[lastCell] += fin;
-            fightPhaseDmg[phaseNow()] += fin;
             dmgHist[dmgIdx] = fin;
             dmgIdx = (dmgIdx + 1) % dmgHist.length;
         }
@@ -3307,7 +3569,7 @@ public class AutoSlayerMod {
         if (tagHp > 0 && tagMaxHp > 0 && d2 >= 0.35) {
             // Learn an absolute-HP warning only when the death followed a genuine burst.
             // A random death must not teach a bogus phase and ruin later attempts.
-            double lead = Math.min(Math.max(2000000.0, tagMaxHp * 0.04), tagMaxHp * 0.2);   // never more than 20% of its health
+            double lead = Math.min(Math.max(2000000.0, tagMaxHp * 0.04), tagMaxHp * 0.2);
             double saferTrigger = Math.min(tagMaxHp, tagHp + lead);
             if (learnedBurstHp < 0 || saferTrigger > learnedBurstHp) {
                 learnedBurstHp = saferTrigger;
@@ -3426,9 +3688,9 @@ public class AutoSlayerMod {
     // ---- Settings: edit .minecraft/config/autoslayer/settings.properties (restart the game after) ----
 
     private static String opt(Properties pr, String key, String def) {
+        if (!pr.containsKey(key)) { pr.setProperty(key, def); return def; }
         String v = pr.getProperty(key);
-        if (v == null || v.trim().isEmpty()) { pr.setProperty(key, def); return def; }
-        return v.trim();
+        return v == null ? "" : v.trim();
     }
 
     private static int optInt(Properties pr, String key, int def) {
@@ -3486,26 +3748,88 @@ public class AutoSlayerMod {
             weaponItem = opt(pr, "weaponItem", weaponItem);
             ignoreLoot = opt(pr, "ignoreLoot", ignoreLoot);
             maxConsecutiveDeaths = optInt(pr, "maxConsecutiveDeaths", maxConsecutiveDeaths);
+            safetyPauseOnChat = Boolean.parseBoolean(opt(pr, "safetyPauseOnChat", String.valueOf(safetyPauseOnChat)));
             questTier = Math.max(1, Math.min(5, optInt(pr, "questTier", questTier)));
             autoSell = Boolean.parseBoolean(opt(pr, "autoSell", String.valueOf(autoSell)));
             sellCommand = opt(pr, "sellCommand", sellCommand);
             sellFreeSlots = Math.max(0, optInt(pr, "sellFreeSlots", sellFreeSlots));
             sellProtect = opt(pr, "sellProtect", sellProtect);
             syncTypeFromScoreboard = Boolean.parseBoolean(opt(pr, "syncTypeFromScoreboard", String.valueOf(syncTypeFromScoreboard)));
+            lookAtHeads = Boolean.parseBoolean(opt(pr, "lookAtHeads", String.valueOf(lookAtHeads)));
+            laserRetreatTicks = optInt(pr, "laserRetreatTicks", laserRetreatTicks);
+            skipWalledMobs = Boolean.parseBoolean(opt(pr, "skipWalledMobs", String.valueOf(skipWalledMobs)));
             f.getParentFile().mkdirs();
+            File tmp = new File(f.getPath() + ".tmp");
             FileOutputStream out = null;
             try {
-                out = new FileOutputStream(f);
-                pr.store(out, "AutoSlayer settings. minibossNames=comma-separated name parts. New keys: healDelayTicks, healPotion, stopAfterKills/Deaths/Minutes (0=off), webhookUrl, deathScreenshot, questTier, autoSell, sellCommand, sellFreeSlots, sellProtect. Restart after editing.");
+                out = new FileOutputStream(tmp);
+                pr.store(out, "AutoSlayer settings. Edit and run /as reload in-game (no restart needed).");
             } finally {
                 if (out != null) try { out.close(); } catch (Exception ignored2) { }
             }
+            if (f.exists()) f.delete();
+            tmp.renameTo(f);
         } catch (Exception ignored) { }
     }
 
-    // ---- v22: auto sell ----
 
-    /** True when the inventory is (almost) full and a sell is allowed right now. */
+    private boolean fightLooksWon() {
+        if (dungeonMode || questCompleteSeen) return true;
+        EntityLivingBase b = lastSeenBoss;
+        if (b == null) return true;
+        if (b.worldObj != mc.theWorld) return false;
+        return b.getHealth() <= 0 || lastBossFrac <= 0.08;
+    }
+
+    private void saveState() {
+        try {
+            Properties pr = new Properties();
+            pr.setProperty("type", String.valueOf(type));
+            pr.setProperty("questTier", String.valueOf(questTier));
+            pr.setProperty("floor", String.valueOf(floorIdx));
+            File f = new File(mc.mcDataDir, "config/autoslayer/state.properties");
+            f.getParentFile().mkdirs();
+            File tmp = new File(f.getPath() + ".tmp");
+            FileOutputStream out = null;
+            try {
+                out = new FileOutputStream(tmp);
+                pr.store(out, "AutoSlayer remembered choices");
+            } finally {
+                if (out != null) try { out.close(); } catch (Exception ignored2) { }
+            }
+            if (f.exists()) f.delete();
+            tmp.renameTo(f);
+        } catch (Exception ignored) { }
+    }
+
+    private void loadState() {
+        try {
+            File f = new File(mc.mcDataDir, "config/autoslayer/state.properties");
+            if (!f.exists()) return;
+            Properties pr = new Properties();
+            FileInputStream in = null;
+            try {
+                in = new FileInputStream(f);
+                pr.load(in);
+            } finally {
+                if (in != null) try { in.close(); } catch (Exception ignored2) { }
+            }
+            int t = Integer.parseInt(pr.getProperty("type", "0"));
+            if (t >= 0 && t < MOBS.length) type = t;
+            int q = Integer.parseInt(pr.getProperty("questTier", String.valueOf(questTier)));
+            if (q >= 1 && q <= 5) questTier = q;
+            int fl = Integer.parseInt(pr.getProperty("floor", "0"));
+            if (fl >= 0 && fl < FLOORS.length) floorIdx = fl;
+        } catch (Exception ignored) { }
+    }
+
+    private void startSession() {
+        sessionStart = System.currentTimeMillis();
+        sessionKills = 0;
+        sessionDeaths = 0;
+        sessionFightTicks = 0;
+    }
+
     private boolean sellDue() {
         if (!autoSell || sellGuiTicks > 0 || mc.currentScreen != null || System.currentTimeMillis() < sellRetryAt) return false;
         int free = 0;
@@ -3518,7 +3842,7 @@ public class AutoSlayerMod {
         sellOpened = false;
         sellTries.clear();
         lastSellSlot = -1;
-        sellGuiTicks = 100;                       // 5 seconds for the menu to open
+        sellGuiTicks = 100;
         sellClickDelay = 6;
         sellRetryAt = System.currentTimeMillis() + 30000;
         say("Inventory full: opening the sell menu (" + sellCommand + ")");
@@ -3526,40 +3850,38 @@ public class AutoSlayerMod {
         else mc.thePlayer.sendChatMessage(sellCommand);
     }
 
-    /** The menu never opened: wrong command, or no Booster Cookie. Two misses in a row switch auto sell off. */
     private void endSellWaiting() {
         sellGuiTicks = 0;
         if (sellOpened) return;
         if (++sellFails >= 2) {
             autoSell = false;
-            say("Auto sell OFF: the sell menu never opened (Booster Cookie active? check sellCommand in settings.properties)");
+            say("Auto sell OFF: the sell menu never opened (Booster Cookie active? check sellCommand)");
         } else {
             say("The sell menu did not open, will try again later");
         }
         sellRetryAt = System.currentTimeMillis() + 60000;
     }
 
-    /** Clicks every unprotected stack of the main inventory (never the hotbar or armor) in the open sell menu. */
     private void handleSellGui() {
         release();
         if (!sellOpened) { sellOpened = true; sellGuiTicks = 400; sellClickDelay = 6; }
         if (--sellGuiTicks <= 0) { finishSell(); return; }
         Container c = ((GuiChest) mc.currentScreen).inventorySlots;
-        if (mc.thePlayer.inventory.getItemStack() != null) {   // an item is stuck on the cursor: this menu is not a shop
+        if (mc.thePlayer.inventory.getItemStack() != null) {
             if (lastSellSlot >= 0) mc.playerController.windowClick(c.windowId, lastSellSlot, 0, 0, mc.thePlayer);
             autoSell = false;
             sellGuiTicks = 0;
             closeChestGui();
-            say("Auto sell OFF: this menu picks items up instead of selling them (wrong sellCommand?)");
+            say("Auto sell OFF: this menu picks items up instead of selling them");
             return;
         }
         if (sellClickDelay > 0) { sellClickDelay--; return; }
         for (Slot sl : c.inventorySlots) {
             if (sl.inventory != mc.thePlayer.inventory || !sl.getHasStack()) continue;
             int idx = sl.getSlotIndex();
-            if (idx < 9 || idx > 35) continue;                  // hotbar and armor are never sold
+            if (idx < 9 || idx > 35) continue;
             Integer tried = sellTries.get(sl.slotNumber);
-            if (tried != null && tried >= 2) continue;          // the shop refuses this item
+            if (tried != null && tried >= 2) continue;
             if (isProtectedFromSale(sl.getStack())) continue;
             sellTries.put(sl.slotNumber, tried == null ? 1 : tried + 1);
             lastSellSlot = sl.slotNumber;
@@ -3577,7 +3899,7 @@ public class AutoSlayerMod {
         sellTotal += sellCount;
         sellFails = 0;
         say("Auto sell: clicked " + sellCount + " stacks (total " + sellTotal + ")");
-        sellRetryAt = System.currentTimeMillis() + (sellCount > 0 ? 20000 : 300000);   // nothing sellable: look again in 5 minutes
+        sellRetryAt = System.currentTimeMillis() + (sellCount > 0 ? 20000 : 300000);
         sendWebhook("**Auto sell** - " + sellCount + " stacks");
     }
 
@@ -3598,9 +3920,6 @@ public class AutoSlayerMod {
         return false;
     }
 
-    // ---- v22: scoreboard (quest sync) and the dump key ----
-
-    /** Scoreboard text from the top line to the bottom line (first entry is the title). */
     private List<String> scoreboardLines() {
         List<String> out = new ArrayList<String>();
         if (mc.theWorld == null) return out;
@@ -3610,7 +3929,7 @@ public class AutoSlayerMod {
         if (obj == null) return out;
         out.add(StringUtils.stripControlCodes(obj.getDisplayName()));
         List<Score> list = new ArrayList<Score>(sb.getSortedScores(obj));
-        for (int i = list.size() - 1; i >= 0; i--) {   // the list is sorted bottom line first
+        for (int i = list.size() - 1; i >= 0; i--) {
             String pn = list.get(i).getPlayerName();
             if (pn == null || pn.startsWith("#")) continue;
             ScorePlayerTeam team = sb.getPlayersTeam(pn);
@@ -3619,11 +3938,6 @@ public class AutoSlayerMod {
         return out;
     }
 
-    /**
-     * Reads the "Slayer Quest" block of the scoreboard: tells whether a quest is running, its tier and its boss.
-     * "No quest line" only counts after the board has shown one at least once, so a server whose board never
-     * shows quests can never make the bot buy quests in a loop.
-     */
     private void syncQuestFromScoreboard() {
         List<String> lines = scoreboardLines();
         int at = -1;
@@ -3659,7 +3973,7 @@ public class AutoSlayerMod {
                 break;
             }
         }
-        if (slain) {          // boss is dead but the quest is not claimed yet: go and claim / take the next one
+        if (slain) {
             if (questActive && !questRequested) questActive = false;
         } else if (!questActive) {
             questActive = true;
@@ -3668,80 +3982,107 @@ public class AutoSlayerMod {
         }
     }
 
-    /** G key: writes everything the bot reads from the game (names, items, scoreboard, menu, chat) to dump.txt. */
+    /** Press G: writes scoreboard, action bar, recent chat, and nearby named entities to config/autoslayer/dump.txt. */
     private void dumpWorld() {
-        if (mc.thePlayer == null || mc.theWorld == null) return;
-        StringBuilder sb = new StringBuilder();
-        sb.append("AutoSlayer dump ").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date())).append("\n");
-        sb.append("player=").append(mc.thePlayer.getName()).append(" pos=").append(Math.round(mc.thePlayer.posX)).append(",")
-                .append(Math.round(mc.thePlayer.posY)).append(",").append(Math.round(mc.thePlayer.posZ)).append("\n");
-        sb.append("slayerType=").append(NAMES[type]).append(" questTier=").append(questTier).append(" questActive=").append(questActive)
-                .append(" seenOnBoard=").append(questSeenOnBoard).append(" mana=").append(mana).append("/").append(maxMana).append("\n");
-        sb.append("actionBar=").append(lastActionBar).append("\n");
-        sb.append("\n== SCOREBOARD ==\n");
-        for (String l : scoreboardLines()) sb.append(l).append("\n");
-        sb.append("\n== ARMOR ==\n");
-        for (ItemStack a : mc.thePlayer.inventory.armorInventory) {
-            if (a == null) continue;
-            sb.append(StringUtils.stripControlCodes(a.getDisplayName())).append("\n");
-            List<String> tip = a.getTooltip(mc.thePlayer, false);
-            if (tip != null) for (String t : tip) sb.append("    ").append(StringUtils.stripControlCodes(t)).append("\n");
-        }
-        sb.append("\n== HOTBAR (name + description) ==\n");
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = mc.thePlayer.inventory.getStackInSlot(i);
-            if (st == null) continue;
-            sb.append("slot ").append(i).append(": ").append(StringUtils.stripControlCodes(st.getDisplayName())).append(" x").append(st.stackSize).append("\n");
-            List<String> tip = st.getTooltip(mc.thePlayer, false);
-            if (tip != null) for (String t : tip) sb.append("    ").append(StringUtils.stripControlCodes(t)).append("\n");
-        }
-        sb.append("\n== INVENTORY ==\n");
-        int free = 0;
-        for (int i = 9; i < 36; i++) {
-            ItemStack st = mc.thePlayer.inventory.getStackInSlot(i);
-            if (st == null) { free++; continue; }
-            sb.append("slot ").append(i).append(": ").append(StringUtils.stripControlCodes(st.getDisplayName())).append(" x").append(st.stackSize).append("\n");
-        }
-        sb.append("free main slots: ").append(free).append("\n");
-        if (mc.currentScreen instanceof GuiChest) {
-            sb.append("\n== OPEN MENU ==\n");
-            for (Slot sl : ((GuiChest) mc.currentScreen).inventorySlots.inventorySlots) {
-                if (sl.inventory == mc.thePlayer.inventory || !sl.getHasStack()) continue;
-                sb.append("menu slot ").append(sl.slotNumber).append(": ").append(StringUtils.stripControlCodes(sl.getStack().getDisplayName())).append("\n");
-            }
-        } else if (mc.currentScreen != null) {
-            sb.append("\n== OPEN SCREEN == ").append(mc.currentScreen.getClass().getSimpleName()).append("\n");
-        }
-        sb.append("\n== ENTITIES within 20 blocks ==\n");
-        int n = 0;
-        for (Entity en : mc.theWorld.loadedEntityList) {
-            if (en == mc.thePlayer || n >= 250) continue;
-            double d = mc.thePlayer.getDistanceToEntity(en);
-            if (d > 20.0) continue;
-            n++;
-            sb.append(en.getClass().getSimpleName()).append(" id=").append(en.getEntityId()).append(" dist=").append(Math.round(d * 10.0) / 10.0)
-                    .append(" dy=").append(Math.round((en.posY - mc.thePlayer.posY) * 10.0) / 10.0);
-            if (en instanceof EntityLivingBase && !(en instanceof EntityArmorStand)) {
-                sb.append(" hp=").append(Math.round(((EntityLivingBase) en).getHealth())).append("/").append(Math.round(((EntityLivingBase) en).getMaxHealth()));
-            }
-            if (en.hasCustomName() || en instanceof EntityArmorStand) {
-                sb.append(" name=\"").append(StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText())).append("\"");
-            }
-            sb.append("\n");
-        }
-        sb.append("\n== LAST CHAT LINES ==\n");
-        for (String l : chatLog) sb.append(l).append("\n");
-        FileWriter w = null;
         try {
             File f = new File(mc.mcDataDir, "config/autoslayer/dump.txt");
             f.getParentFile().mkdirs();
-            w = new FileWriter(f, false);
-            w.write(sb.toString());
-            say("Dump saved: .minecraft/config/autoslayer/dump.txt (send this file to get the bot tuned for the server)");
+            FileWriter w = null;
+            try {
+                w = new FileWriter(f, false);
+                w.write("=== AutoSlayer Dump ===\n");
+                w.write("ActionBar: " + lastActionBar + "\n\n--- Scoreboard ---\n");
+                if (mc.theWorld != null && mc.theWorld.getScoreboard() != null) {
+                    Scoreboard sb = mc.theWorld.getScoreboard();
+                    ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
+                    if (obj != null) {
+                        for (Score sc : sb.getSortedScores(obj)) {
+                            ScorePlayerTeam team = sb.getPlayersTeam(sc.getPlayerName());
+                            w.write(StringUtils.stripControlCodes(ScorePlayerTeam.formatPlayerName(team, sc.getPlayerName())) + "\n");
+                        }
+                    }
+                }
+                w.write("\n--- Nearby Named Entities (24b) ---\n");
+                if (mc.theWorld != null && mc.thePlayer != null) {
+                    for (Entity en : mc.theWorld.loadedEntityList) {
+                        if (en.isDead || mc.thePlayer.getDistanceToEntity(en) > 24.0) continue;
+                        if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+                        String n = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+                        w.write(en.getClass().getSimpleName() + " [" + Math.round(mc.thePlayer.getDistanceToEntity(en)) + "b]: " + n + "\n");
+                    }
+                }
+                w.write("\n--- Recent Chat ---\n");
+                for (String c : chatLog) w.write(c + "\n");
+            } finally {
+                if (w != null) try { w.close(); } catch (Exception ignored2) { }
+            }
+            say("Dumped game text to config/autoslayer/dump.txt");
         } catch (Exception ex) {
-            say("Dump failed: " + ex);
-        } finally {
-            if (w != null) try { w.close(); } catch (Exception ignored) { }
+            say("Dump failed: " + ex.getMessage());
+        }
+    }
+
+    /** In-game client command: /as stats  OR  /as set <key> <value> */
+    private class AutoSlayerCommand extends CommandBase {
+        public String getCommandName() { return "as"; }
+        public String getCommandUsage(ICommandSender sender) { return "/as <stats|reload|help|set> [key] [value]"; }
+        public int getRequiredPermissionLevel() { return 0; }
+        public boolean canCommandSenderUseCommand(ICommandSender sender) { return true; }
+
+        public void processCommand(ICommandSender sender, String[] args) {
+            if (args.length == 0 || args[0].equalsIgnoreCase("stats")) {
+                showStrategy();
+                return;
+            }
+            if (args[0].equalsIgnoreCase("reload")) {
+                loadSettings();
+                say("Reloaded settings.properties live!");
+                return;
+            }
+            if (args[0].equalsIgnoreCase("help")) {
+                say("Commands: /as stats | /as reload | /as set <key> <value>");
+                say("Keys: healbelow, autoquest, questtier, pickbeacons, lookatheads, skipwalledmobs, laserretreatticks, healdelayticks, safetypauseonchat, autosell, weaponitem, healitem");
+                return;
+            }
+            if (args[0].equalsIgnoreCase("set") && args.length >= 2) {
+                String k = args[1].toLowerCase();
+                StringBuilder vb = new StringBuilder();
+                for (int i = 2; i < args.length; i++) vb.append(i > 2 ? " " : "").append(args[i]);
+                String v = vb.toString();
+                try {
+                    if (k.equals("healbelow")) healBelow = Math.max(0.1F, Math.min(0.95F, Float.parseFloat(v)));
+                    else if (k.equals("autoquest")) autoQuest = Boolean.parseBoolean(v);
+                    else if (k.equals("questcommand")) questCommand = v;
+                    else if (k.equals("questtier")) { questTier = Math.max(1, Math.min(5, Integer.parseInt(v))); saveState(); }
+                    else if (k.equals("debugitems")) debugItems = Boolean.parseBoolean(v);
+                    else if (k.equals("pickbeacons")) pickBeacons = Boolean.parseBoolean(v);
+                    else if (k.equals("lookatheads")) lookAtHeads = Boolean.parseBoolean(v);
+                    else if (k.equals("skipwalledmobs")) skipWalledMobs = Boolean.parseBoolean(v);
+                    else if (k.equals("laserretreatticks")) laserRetreatTicks = Math.max(60, Integer.parseInt(v));
+                    else if (k.equals("healdelayticks")) healDelayTicks = Math.max(20, Integer.parseInt(v));
+                    else if (k.equals("safetypauseonchat")) safetyPauseOnChat = Boolean.parseBoolean(v);
+                    else if (k.equals("autosell")) autoSell = Boolean.parseBoolean(v);
+                    else if (k.equals("sellcommand")) sellCommand = v;
+                    else if (k.equals("weaponitem")) weaponItem = v;
+                    else if (k.equals("healitem")) healItem = v;
+                    else if (k.equals("ignoreloot")) ignoreLoot = v;
+                    else if (k.equals("minibossnames")) minibossNames = v;
+                    else if (k.equals("webhookurl")) webhookUrl = v;
+                    else if (k.equals("stopafterkills")) stopAfterKills = Integer.parseInt(v);
+                    else if (k.equals("stopafterdeaths")) stopAfterDeaths = Integer.parseInt(v);
+                    else if (k.equals("stopafterminutes")) stopAfterMinutes = Integer.parseInt(v);
+                    else if (k.equals("maxconsecutivedeaths")) maxConsecutiveDeaths = Integer.parseInt(v);
+                    else if (k.equals("dungeonautostart")) dungeonAutoStart = Boolean.parseBoolean(v);
+                    else if (k.equals("dungeonautofreechest")) dungeonAutoFreeChest = Boolean.parseBoolean(v);
+                    else { say("Unknown key: " + args[1]); return; }
+                } catch (NumberFormatException ex) {
+                    say("Invalid number for " + args[1] + ": " + v);
+                    return;
+                }
+                say("Set " + args[1] + " = " + v);
+                return;
+            }
+            say("Usage: /as stats | /as reload | /as help | /as set <key> <value>");
         }
     }
 
