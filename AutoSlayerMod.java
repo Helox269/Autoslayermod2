@@ -75,7 +75,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "3.7", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "3.8", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -257,10 +257,11 @@ public class AutoSlayerMod {
     private static final float TANK_MARGIN = 0.15F;            // stay and fight if your health beats the biggest hit by this much
     private static final int COUNTER_TICKS = 60;                  // all-out attack time after a dodge (60 = 3 seconds)
     private static final int SIG_WINDOW = 40;                    // ticks before a big hit that count as "just before it" (40 = 2 seconds)
-    private static final int SIG_MIN_HITS = 2;                    // times a sign must be followed by a big hit to be trusted
+    private static final int SIG_MIN_HITS = 4;                    // times a sign must be followed by a big hit to be trusted
     private static final int ESCAPE_TICKS = 60;                   // how long to run away (60 = 3 seconds)
     private static final Pattern HP_PATTERN = Pattern.compile("([0-9][0-9.,]*[KkMmBb]?)/([0-9][0-9.,]*[KkMmBb]?)");
-    private static final float BURST_DROP = 0.35F;               // losing this much health in 1 second = big hit, escape
+    private static final Pattern SINGLE_HP_PATTERN = Pattern.compile("(?<![0-9./])([0-9][0-9.,]*[KkMmBb]?)\\s*\\u2764");
+    private static final float BURST_DROP = 0.50F;               // losing this much health in 1 second = big hit, escape
     private static final float LOW_HP_STOP = 0.2F;               // stop fighting below 20% health until it recovers
     private static final float MANA_RESERVE = 0.25F;             // wands/orb/sword ability only above this share of your mana (the rest is kept for healing)
     private static final Pattern MANA_PATTERN = Pattern.compile("([0-9,]+)/([0-9,]+)\\S?\\s*Mana");
@@ -360,7 +361,7 @@ public class AutoSlayerMod {
     private BlockPos activeBeacon;
     private int beaconTicks, beaconStuckTicks;
     private long beaconScanTick = -1;
-    private boolean laser66Done, laser33Done;
+    private boolean laser66Done, laser33Done, laser17Done;
     private final java.util.Set<BlockPos> ignoredBeacons = new java.util.HashSet<BlockPos>();
     private int errorStreak, sessionKills;
     private boolean deathHandled;          // the death was already processed (the death screen lasts many ticks)
@@ -379,6 +380,7 @@ public class AutoSlayerMod {
     private double lastBossSpeed = 0.0;
     private long lastTelegraphDodge = -1000;
     private double tagFrac = -1;
+    private double bossPeakHp = -1;
     // Absolute boss-HP learning for attacks tied to a fixed health value (e.g. T4 Voidgloom near 76M).
     private double tagHp = -1, tagMaxHp = -1, lastObservedBossHp = -1, learnedBurstHp = -1;
     private boolean learnedBurstTriggered;
@@ -569,7 +571,7 @@ public class AutoSlayerMod {
                 if (nearBoss || (wasFight && minibossMode)) {
                     float peak = 0;
                     for (float h : hpHist) peak = Math.max(peak, h);
-                    bigHitSize = Math.max(bigHitSize, peak / Math.max(1F, mc.thePlayer.getMaxHealth()));
+                    bigHitSize = Math.max(bigHitSize, Math.min(0.65F, peak / Math.max(1F, mc.thePlayer.getMaxHealth())));
                     learn(true);
                 }
                 if (deathScreenshot) {   // a picture of the death screen beats any guess about the cause
@@ -795,8 +797,10 @@ public class AutoSlayerMod {
                 activeBeacon = null;
                 beaconTicks = 0;
                 beaconStuckTicks = 0;
+                bossPeakHp = -1;
                 laser66Done = false;
                 laser33Done = false;
+                laser17Done = false;
                 snapshotExistingBeacons();
             }
         }
@@ -894,7 +898,8 @@ public class AutoSlayerMod {
             retreat();
             return;
         }
-        if (bossMode && kiteNoHeal && healDelay > 0 && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < 0.55F) {
+        if (bossMode && !voidgloomHitsPhase && kiteNoHeal && healDelay > 0
+                && mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth()) < 0.32F) {
             if (potionDelay == 0 && useItem(healPotion)) { potionDelay = 60; itemUseDelay = 2; }
             retreat(); // learned from a death: do not trade blows while the heal is recharging
             return;
@@ -1417,7 +1422,7 @@ public class AutoSlayerMod {
             questActive = false;    // died to the boss: the quest failed, retake the SAME tier
             questRequested = false;
         }
-        if (bossMode && (msg.startsWith("[BOSS]") || !isPlayerMsg)) {
+        if (bossMode && msg.startsWith("[BOSS]")) {
             String key = norm(msg);
             if (!key.isEmpty()) signal("CHAT:" + key);
         }
@@ -2013,7 +2018,14 @@ public class AutoSlayerMod {
             sessionKills++;
             sessionFightTicks += ticks;
             winStreak++;
-            if (minFrac > 0.5F && winStreak >= 2 && caution > 0) { caution--; winStreak = 0; } // easy wins: relax again
+            if (winStreak >= 2) {
+                if (caution > 0) caution--;
+                if (escapeExtra > 0) escapeExtra = Math.max(0, escapeExtra - 15);
+                if (tankExtra > 0F) tankExtra = Math.max(0F, tankExtra - 0.10F);
+                if (bigHitSize > 0.35F) bigHitSize = Math.max(0.35F, bigHitSize - 0.08F);
+                kiteNoHeal = false;
+                winStreak = 0;
+            }
         }
         appendHistory(died, ticks);
         if (!died) appendSessionKill(ticks);
@@ -2099,6 +2111,7 @@ public class AutoSlayerMod {
         lastObservedBossHp = -1;
         learnedBurstTriggered = false;
         tagFrac = -1;
+        bossPeakHp = -1;
         tagHp = -1;
         tagMaxHp = -1;
         nextDodgeTick = 0;
@@ -2701,7 +2714,7 @@ public class AutoSlayerMod {
         for (Map.Entry<String, Long> en : recentSig.entrySet()) {
             if (tickCounter - en.getValue() <= SIG_WINDOW) {
                 int[] st = sig.get(en.getKey());
-                if (st != null) st[1]++;
+                if (st != null && st[1] < st[0]) st[1]++;
             }
         }
         saveLearning();
@@ -2730,14 +2743,16 @@ public class AutoSlayerMod {
         }
         if (!fresh) return;
         st[0]++;
-        if (st[1] >= SIG_MIN_HITS && st[1] * 10 >= st[0] * 6 && escapeTicks == 0) {
+        if (voidgloomHitsPhase) return;
+        if (key.equals("SWING") || key.equals("SCREAM") || key.equals("TELEPORT") || key.startsWith("TAG:")) return;
+        if (st[1] >= SIG_MIN_HITS && st[1] * 10 >= st[0] * 7 && escapeTicks == 0) {
             predictedAttack("Known attack sign");
         }
     }
 
     private int knownSigns() {
         int n = 0;
-        for (int[] st : sig.values()) if (st[1] >= SIG_MIN_HITS && st[1] * 10 >= st[0] * 6) n++;
+        for (int[] st : sig.values()) if (st[1] >= SIG_MIN_HITS && st[1] * 10 >= st[0] * 7) n++;
         return n;
     }
 
@@ -2785,6 +2800,7 @@ public class AutoSlayerMod {
 
     /** Computes a live 0.0-1.0 threat score from boss state, timer, and telegraphs, triggering early dodges. */
     private void updateThreatScore(EntityLivingBase boss) {
+        if (voidgloomHitsPhase) return;
         double threat = 0.0;
         // 1. Approaching learned hit interval
         if (nextDodgeTick > 0) {
@@ -2837,6 +2853,29 @@ public class AutoSlayerMod {
         dodgeDmgTaken = 0.0;
     }
 
+    /** Baseline max HP for Voidgloom Seraph tiers when the server tag only shows current HP ("192M"). */
+    private double knownBossMaxHp() {
+        if (type == 3 && !minibossMode) {
+            if (questTier == 1) return 300000.0;
+            if (questTier == 2) return 12000000.0;
+            if (questTier == 3) return 50000000.0;
+            if (questTier == 4) return 210000000.0;
+        }
+        return -1;
+    }
+
+    /** True if an overhead tag belongs to the active boss/mini-boss (never a normal mob like "[Lv85] Voidling Fanatic"). */
+    private boolean isOwnBossHpTag(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        if (minibossMode) return isMinibossTagged(raw);
+        String low = raw.toLowerCase();
+        if (low.contains("[lv")) return false;
+        if (isMinibossTagged(raw)) return false;
+        if (dungeonMode) return isDungeonBossName(low);
+        String expected = BOSS_NAMES[type].toLowerCase();
+        return low.contains(expected) || (type == 0 && low.contains("atoned horror"));
+    }
+
     /** One pass over the name tags around the boss gives both its health text and its tag fingerprint. */
     private void scanTags(EntityLivingBase boss) {
         if (boss == tagBossRef && tickCounter - tagScanTick < 5) return;
@@ -2846,9 +2885,11 @@ public class AutoSlayerMod {
         double frac = -1;
         double currentHp = -1, maximumHp = -1;
         for (Entity en : mc.theWorld.loadedEntityList) {
-            if (!en.hasCustomName() || en.getDistanceToEntity(boss) > 4) continue;
+            if (!en.hasCustomName() || en.getDistanceToEntity(boss) > 4.5) continue;
+            if (Math.abs(en.posY - boss.posY) > 5.5) continue;
             String raw = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
-            if (frac < 0) {
+            boolean bossTag = isOwnBossHpTag(raw);
+            if (bossTag && frac < 0) {
                 Matcher m = HP_PATTERN.matcher(raw);
                 if (m.find()) {
                     try {
@@ -2856,16 +2897,28 @@ public class AutoSlayerMod {
                         currentHp = parseNum(m.group(1));
                         if (maximumHp > 0) frac = Math.min(1.0, currentHp / maximumHp);
                     } catch (NumberFormatException ignored) { }
+                } else {
+                    Matcher sm = SINGLE_HP_PATTERN.matcher(raw);
+                    if (sm.find()) {
+                        try {
+                            currentHp = parseNum(sm.group(1));
+                            if (currentHp > bossPeakHp) bossPeakHp = currentHp;
+                            double knownMax = knownBossMaxHp();
+                            maximumHp = Math.max(bossPeakHp, knownMax);
+                            if (maximumHp > 0) frac = Math.min(1.0, currentHp / maximumHp);
+                        } catch (NumberFormatException ignored) { }
+                    }
                 }
             }
             if (en == boss) continue;
-            if (!hasLetter(raw)) continue; // ignore damage-number holograms
+            if (!bossTag && !raw.toLowerCase().contains("spawned by:")) continue;
+            if (!hasLetter(raw)) continue;
             String t = norm(raw);
             if (!t.isEmpty()) set.add(t);
         }
         boolean hits = false;
         for (String s : set) {
-            if (HITS_PATTERN.matcher(s).find()) { hits = true; break; }   // "Hits" and the last "Hit"
+            if (HITS_PATTERN.matcher(s).find()) { hits = true; break; }
         }
         voidgloomHitsPhase = (type == 3 && !minibossMode && hits);
         tagFrac = frac;
@@ -2895,49 +2948,42 @@ public class AutoSlayerMod {
         return t.length() > 60 ? t.substring(0, 60) : t;
     }
 
-    /** Watches the boss health and runs away when it passes one of BOSS_ESCAPE_PERCENT. */
+    /** Watches the boss health and reacts to configured or learned danger spots. */
     private void checkBossThresholds(EntityLivingBase boss) {
         double f = bossFraction(boss);
-        // Learn and replay absolute-HP attack phases, even when the server's boss max HP changes.
-        // The learned trigger is deliberately above the HP where the previous death happened.
         if (tagHp > 0 && learnedBurstHp > 0 && !learnedBurstTriggered) {
-            if (lastObservedBossHp < 0 || (lastObservedBossHp > learnedBurstHp && tagHp <= learnedBurstHp)) {
-                if (tagHp <= learnedBurstHp) {
-                    learnedBurstTriggered = true;
-                    predictedAttack("Learned dangerous boss HP phase near " + Math.round(learnedBurstHp / 1000000.0) + "M");
-                }
+            if (lastObservedBossHp > learnedBurstHp && tagHp <= learnedBurstHp) {
+                learnedBurstTriggered = true;
+                predictedAttack("Learned dangerous boss HP phase near " + Math.round(learnedBurstHp / 1000000.0) + "M");
             }
         }
         if (tagHp > 0) lastObservedBossHp = tagHp;
         if (f < 0) return;
-        // T3/T4 Voidgloom Seraph Laser Phase (Broken Heart Radiation) triggers at 66% and 33% HP:
-        // retreat and heal immediately so the spinning lasers don't 1-shot you in melee range.
-        if (type == 3 && !minibossMode && questTier >= 3) {
-            // Two separate checks (not else-if): if the HP reading jumps past both lines at once, both are caught.
-            if (!laser66Done && lastBossFrac > 0.68 && f <= 0.68) {
+        // Voidgloom Seraph: 66.7% and 33.3% are Malevolent Hitshields (keep hitting with Soulcry).
+        // Real Broken Heart Radiation (lasers) is T4-only at 83.3%, 50.0%, and 16.7% HP;
+        // sprinting out of reach deals 20% Max HP/s True Damage and blocks beacon pickup, so heal in range.
+        if (type == 3 && !minibossMode && questTier >= 4) {
+            if (!laser66Done && lastBossFrac > 0.84 && f <= 0.84) {
                 laser66Done = true;
-                startLaserPhase("66%", laser66Ticks);
+                if (healDelay == 0) { heal(); itemUseDelay = 2; }
+                say("Voidgloom 83% Laser Phase (staying in range, healing)");
             }
-            if (!laser33Done && lastBossFrac > 0.35 && f <= 0.35) {
+            if (!laser33Done && lastBossFrac > 0.51 && f <= 0.51) {
                 laser33Done = true;
-                startLaserPhase("33%", laser33Ticks);
+                if (healDelay == 0) { heal(); itemUseDelay = 2; }
+                say("Voidgloom 50% Laser Phase (staying in range, healing)");
+            }
+            if (!laser17Done && lastBossFrac > 0.18 && f <= 0.18) {
+                laser17Done = true;
+                if (healDelay == 0) { heal(); itemUseDelay = 2; }
+                say("Voidgloom 17% Laser Phase (staying in range, healing)");
             }
         }
         for (int th : BOSS_ESCAPE_PERCENT) tryEscape(th, f);
-        for (int b = 1; b <= 19; b++) {
-            if (hitCounts[b] >= LEARN_MIN_HITS) tryEscape(b * 5 + LEARN_LEAD + caution, f); // learned spots
+        for (int b = 1; b <= 18; b++) {
+            if (hitCounts[b] >= LEARN_MIN_HITS) tryEscape(b * 5 + LEARN_LEAD + caution, f);
         }
         lastBossFrac = f;
-    }
-
-    /** Voidgloom laser phase: run for a long time, heal on the way, and keep other logic from cutting the run short. */
-    private void startLaserPhase(String which, int retreatTicks) {
-        int ticks = Math.max(60, retreatTicks);
-        escapeTicks = Math.max(escapeTicks, ticks);
-        laserUntilTick = tickCounter + ticks;
-        float frac = mc.thePlayer.getHealth() / Math.max(1F, mc.thePlayer.getMaxHealth());
-        if (healDelay == 0 && frac < 0.95F) { heal(); itemUseDelay = 2; }
-        say("Voidgloom " + which + " Laser Phase! Dodging");
     }
 
     /** Looks briefly at nearby Voidgloom Nukekubi floating heads (ArmorStands wearing a skull) to break them. */
@@ -3003,11 +3049,11 @@ public class AutoSlayerMod {
         }
     }
 
-    /** Remembers the boss HP step where you just took a big hit. */
+    /** Remembers the boss HP step where you just took a big hit (ignores full-HP and Hitshield hits). */
     private void recordBigHit() {
+        if (voidgloomHitsPhase || tagFrac < 0) return;
         int b = (int) Math.round(lastBossFrac * 100 / 5.0);
-        if (b < 1) return; // ignore the very start of the fight
-        if (b > 19) b = 19; // clamp near-full HP into the last bucket instead of dropping the hit
+        if (b < 1 || b > 18 || hitSeen[b]) return;
         hitSeen[b] = true;
         hitCounts[b]++;
         if (hitCounts[b] == LEARN_MIN_HITS) say("Learned: boss hits hard near " + (b * 5) + "% HP");
@@ -3056,7 +3102,8 @@ public class AutoSlayerMod {
         for (Slot sl : c.inventorySlots) {
             if (sl.inventory == mc.thePlayer.inventory || !sl.getHasStack()) continue; // only the menu, never your own items
             String n = StringUtils.stripControlCodes(sl.getStack().getDisplayName()).toLowerCase();
-            if (n.contains("slayer quest complete") || n.contains("claim reward") || n.contains("click to collect")) {
+            if (n.contains("slayer quest complete") || n.contains("slayer quest failed")
+                    || n.contains("claim reward") || n.contains("click to collect")) {
                 if (claim == null) claim = sl;
             } else if (n.startsWith("confirm") || n.contains("start slayer")) {
                 if (confirm == null) confirm = sl;
@@ -3717,7 +3764,7 @@ public class AutoSlayerMod {
 
     /** Predicts the next boss movement from the last TWO observed states. */
     private void predictNextMovement() {
-        if (prevState < 0 || tickCounter - lastSequencePrediction < 12) return;
+        if (voidgloomHitsPhase || prevState < 0 || tickCounter - lastSequencePrediction < 12) return;
         int base = (prevState * 7 + bState) * 7;
         int total = 0, bestState = -1, bestCount = 0;
         for (int nextState = 0; nextState < 7; nextState++) {
@@ -3871,7 +3918,7 @@ public class AutoSlayerMod {
     }
 
     private float lowLine() {
-        return Math.min(0.45F, LOW_HP_STOP + 0.04F * caution);
+        return Math.min(0.30F, LOW_HP_STOP + 0.02F * caution);
     }
 
     private float tankMargin() {
@@ -3914,7 +3961,7 @@ public class AutoSlayerMod {
             cause = "sudden non-burst death (no caution penalty)";
             notes.add("kept current plan (insufficient damage evidence)");
         } else if (d2 >= 0.55) {                             // lost over half your health in 2 seconds: a burst
-            bigHitSize = Math.max(bigHitSize, (float) Math.min(1.0, d2));
+            bigHitSize = Math.max(bigHitSize, (float) Math.min(0.65, d2));
             phaseCare[ph] = Math.min(0.3, phaseCare[ph] + 0.1);
             notes.add("heal earlier when the boss is at " + (100 - ph * 25) + "-" + (75 - ph * 25) + "%");
             if (tankedIt) {
@@ -3948,7 +3995,7 @@ public class AutoSlayerMod {
         for (Map.Entry<String, Long> en : recentSig.entrySet()) {
             if (tickCounter - en.getValue() <= 60) {
                 int[] st = sig.get(en.getKey());
-                if (st != null) st[1]++;
+                if (st != null && st[1] < st[0]) st[1]++;
             }
         }
         // Spots that dealt a quarter or more of the damage: avoid them next time, and count that damage double
