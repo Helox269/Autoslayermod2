@@ -74,7 +74,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "3.0", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "3.3", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -149,6 +149,7 @@ public class AutoSlayerMod {
     private String sellProtectSource = null;
     private boolean syncTypeFromScoreboard = true;
     private boolean questSeenOnBoard;
+    private boolean bossSpawnedOnBoard;
     private int strayGuiTicks;
     private int sessionDeaths;
     private EntityLivingBase lastSeenBoss;
@@ -421,6 +422,7 @@ public class AutoSlayerMod {
             ignoredKeys.clear();
             wallSkipMap.clear();
             wallAvoidTicks = 0;
+            bossSpawnedOnBoard = false;
             needFreeChest = false;
             freeChestPos = null;
             freeChestTicks = 0;
@@ -458,6 +460,7 @@ public class AutoSlayerMod {
         world = mc.theWorld;
         wallSkipMap.clear();
         wallAvoidTicks = 0;
+        bossSpawnedOnBoard = false;
         if (enabled) { snapshotExistingBeacons(); startSession(); }
         release();
         if (!enabled) flushRestore();   // never leave a wand in your hand after switching off
@@ -496,6 +499,7 @@ public class AutoSlayerMod {
             ignoredKeys.clear();
             wallSkipMap.clear();
             wallAvoidTicks = 0;
+            bossSpawnedOnBoard = false;
             needFreeChest = false;
             freeChestPos = null;
             freeChestTicks = 0;
@@ -515,6 +519,7 @@ public class AutoSlayerMod {
                 pendingRestoreTicks = 0;      // a stale hotbar restore must not fire after respawn
                 pendingRestoreSlot = -1;
                 laserUntilTick = -1;
+                bossSpawnedOnBoard = false;
                 activeHead = null;
                 headLookTicks = 0;
                 boolean wasFight = inFight;
@@ -612,8 +617,10 @@ public class AutoSlayerMod {
                 if (it.next().getValue() <= tickCounter) it.remove();
             }
         }
-        if (tickCounter % 20 == 0) {
+        if (tickCounter % 5 == 0) {
             refreshMinibossCache();
+        }
+        if (tickCounter % 20 == 0) {
             if (tickCounter % 40 == 0 && !dungeonMode) syncQuestFromScoreboard();
             if (stopAfterMinutes > 0 && sessionStart > 0
                     && System.currentTimeMillis() - sessionStart >= stopAfterMinutes * 60000L) {
@@ -841,7 +848,7 @@ public class AutoSlayerMod {
             startSell();
             return;
         }
-        EntityLivingBase target = bossMode ? boss : nearestMob(mc.thePlayer, RANGE);
+        EntityLivingBase target = bossMode ? boss : (bossSpawnedOnBoard && !dungeonMode ? null : nearestMob(mc.thePlayer, RANGE));
         if (lastTarget != null && lastTarget != target && lastTarget.isDead && !bossMode) mobKills++;
         lastTarget = target;
         if (target == null) {
@@ -876,26 +883,40 @@ public class AutoSlayerMod {
     /** Your boss is remembered until it dies, so the whole world is only scanned when it is missing. */
     private EntityLivingBase findBoss() {
         if (cachedBoss != null) {
-            if (!cachedBoss.isDead && cachedBoss.getHealth() > 0 && cachedBoss.worldObj == mc.theWorld) return cachedBoss;
+            if (!cachedBoss.isDead && cachedBoss.getHealth() > 0 && cachedBoss.worldObj == mc.theWorld
+                    && !foreignCache.contains(cachedBoss.getEntityId())) {
+                return cachedBoss;
+            }
             cachedBoss = null;
         }
-        if (tickCounter % 5 != 0) return null;
+        if (!bossSpawnedOnBoard && tickCounter % 5 != 0) return null;
         cachedBoss = scanForBoss();
         return cachedBoss;
     }
 
     /** Finds your real slayer boss (or the active Catacombs floor boss in dungeon mode). */
+    private static boolean isSpawnedByMe(String low, String meLower) {
+        int idx = low.indexOf("spawned by:");
+        if (idx < 0) return false;
+        String rest = low.substring(idx + 11).trim();
+        if (rest.equals(meLower)) return true;
+        if (rest.startsWith(meLower)) {
+            char next = rest.charAt(meLower.length());
+            return !((next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '_');
+        }
+        return false;
+    }
+
     private EntityLivingBase scanForBoss() {
         if (dungeonMode) return scanForDungeonBoss();
-        String me = mc.thePlayer.getName();
-        String tag = "spawned by: " + me.toLowerCase();
+        String me = mc.thePlayer.getName().toLowerCase();
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
             String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
             String low = name.toLowerCase();
             // Never match player pets like "[Lv100] <you>'s Enderman" or mini-boss tags
             if (isMinibossTagged(name)) continue;
-            if (low.contains(tag)) {
+            if (isSpawnedByMe(low, me)) {
                 EntityLivingBase boss = resolveTaggedMob(en, true);
                 if (boss != null && !hasNearbyMinibossTag(boss) && !miniCache.contains(boss.getEntityId())) {
                     // Read tier from the boss's own overhead name tag if present
@@ -953,7 +974,7 @@ public class AutoSlayerMod {
             if (Math.abs(en.posY - tag.posY) > 3.5) continue;
             double hd = Math.hypot(en.posX - tag.posX, en.posZ - tag.posZ);
             if (hd > maxHd) continue;
-            if (petCache.contains(en.getEntityId()) || foreignCache.contains(en.getEntityId())) continue;
+            if (petCache.contains(en.getEntityId()) || (!strictBoss && foreignCache.contains(en.getEntityId()))) continue;
             if (!strictBoss && en == ignored && ignoreTicks > 0) continue;
             if (strictBoss && miniCache.contains(en.getEntityId())) continue;
             // tie-break toward higher max health: the boss is always the beefier mob under its own tag
@@ -1008,6 +1029,18 @@ public class AutoSlayerMod {
         return null;
     }
 
+    /** True if this mob has our own "Spawned by: <me>" armor stand stacked on it. */
+    private boolean isOwnedByMe(EntityLivingBase mob, String meLower) {
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+            if (Math.abs(en.posY - mob.posY) > 4.5) continue;
+            if (Math.hypot(en.posX - mob.posX, en.posZ - mob.posZ) > 3.5) continue;
+            String low = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText()).toLowerCase();
+            if (isSpawnedByMe(low, meLower)) return true;
+        }
+        return false;
+    }
+
     /** Re-scans name tags every second: which mobs are mini-bosses, pets, or other players' bosses. */
     private void refreshMinibossCache() {
         miniCache.clear();
@@ -1026,9 +1059,16 @@ public class AutoSlayerMod {
                 continue;
             }
             String low = name.toLowerCase();
-            if (low.contains("spawned by:") && !low.contains(me)) {
-                EntityLivingBase other = resolveTaggedMob(en, true);   // somebody else's boss: you cannot hurt it
+            if (low.contains("spawned by:") && !isSpawnedByMe(low, me)) {
+                EntityLivingBase other = resolveTaggedMob(en, false);   // wider radius to catch moving/teleporting foreign bosses
                 if (other != null) foreignCache.add(other.getEntityId());
+                continue;
+            }
+            if (!dungeonMode && (low.contains(BOSS_NAMES[type].toLowerCase()) || (type == 0 && low.contains("atoned horror")))) {
+                EntityLivingBase bMob = resolveTaggedMob(en, false);
+                if (bMob != null && bMob != cachedBoss && !isOwnedByMe(bMob, me)) {
+                    foreignCache.add(bMob.getEntityId());
+                }
                 continue;
             }
             if (dungeonMode) {
@@ -1192,11 +1232,13 @@ public class AutoSlayerMod {
         }
         if (slayerMsg && up.contains("QUEST") && up.contains("COMPLETE")) {
             questCompleteSeen = true;
+            bossSpawnedOnBoard = false;
             questActive = false;    // boss killed: quest is done, take the next one (same tier)
             questRequested = false;
             lootUntilTick = tickCounter + 120;   // 6s to walk over the boss drops before they despawn
         }
         if (slayerMsg && up.contains("QUEST") && up.contains("FAILED")) {
+            bossSpawnedOnBoard = false;
             questActive = false;    // died to the boss: the quest failed, retake the SAME tier
             questRequested = false;
         }
@@ -1623,6 +1665,7 @@ public class AutoSlayerMod {
             }
             return true;
         }
+        if (flat > 1.5) mc.thePlayer.rotationYaw = steerAroundWall(mc.thePlayer.rotationYaw);
         boolean wantMove = flat > 1.5 && groundAhead(mc.thePlayer.rotationYaw, 1.2, 4);
         press(mc.gameSettings.keyBindForward, wantMove);
         press(mc.gameSettings.keyBindSprint, wantMove);
@@ -1634,7 +1677,8 @@ public class AutoSlayerMod {
         press(mc.gameSettings.keyBindLeft, false);
         press(mc.gameSettings.keyBindJump, mc.thePlayer.isCollidedHorizontally || (freeChestPos.getY() - mc.thePlayer.posY > 0.5 && flat < 4.0));
         if (aotvDelay == 0 && dist > aotvDistance && findSlot(aotvItem) >= 0
-                && groundAhead(mc.thePlayer.rotationYaw, Math.min(11.0, flat), 10)) {
+                && groundAhead(mc.thePlayer.rotationYaw, Math.min(11.0, flat), 10)
+                && wallAvoidTicks == 0 && canTeleportClear(mc.thePlayer.rotationYaw, mc.thePlayer.rotationPitch, 5.5)) {
             if (aotvAimed) {
                 useItem(aotvItem);
                 aotvAimed = false;
@@ -2277,6 +2321,7 @@ public class AutoSlayerMod {
 
         // Aim at the middle of the mob's body (Endermen are tall)
         AxisAlignedBB bb = t.getEntityBoundingBox();
+        if (bb == null) return;
         Vec3 eyes = mc.thePlayer.getPositionEyes(1.0F);
         double dx = (bb.minX + bb.maxX) / 2 - eyes.xCoord;
         double dy = (bb.minY + bb.maxY) / 2 - eyes.yCoord;
@@ -2694,6 +2739,7 @@ public class AutoSlayerMod {
                 activeHead = null;
                 headLookTicks = 0;
             } else {
+                release();
                 headLookTicks--;
                 Vec3 eyes = mc.thePlayer.getPositionEyes(1.0F);
                 double dx = activeHead.posX - eyes.xCoord;
@@ -3136,7 +3182,7 @@ public class AutoSlayerMod {
         String usedName = StringUtils.stripControlCodes(stack.getDisplayName());
         lastUsedItem = usedName.toLowerCase();
         lastUsedTick = tickCounter;
-        if (debugItems && !usedName.toLowerCase().contains(aotvItem.toLowerCase())) { // AOTV fires every half second: no chat spam
+        if (debugItems && !containsIgnoreCase(usedName.toLowerCase(), aotvItem)) { // AOTV fires every half second: no chat spam
             say("Used " + usedName + (mana >= 0 ? " (mana " + mana + ")" : ""));
         }
         return true;
@@ -3945,6 +3991,7 @@ public class AutoSlayerMod {
             if (lines.get(i).toLowerCase().contains("slayer quest")) { at = i; break; }
         }
         if (at < 0) {
+            bossSpawnedOnBoard = false;
             if (questSeenOnBoard && questActive && !questRequested) {
                 questActive = false;
                 say("The scoreboard shows no slayer quest: taking a new one");
@@ -3952,10 +3999,12 @@ public class AutoSlayerMod {
             return;
         }
         questSeenOnBoard = true;
-        boolean slain = false;
+        boolean slainOrFailed = false;
+        boolean slayBoss = false;
         for (int j = at + 1; j < lines.size() && j <= at + 3; j++) {
             String low = lines.get(j).toLowerCase();
-            if (low.contains("boss slain")) slain = true;
+            if (low.contains("boss slain") || low.contains("quest failed")) slainOrFailed = true;
+            if (low.contains("slay the boss")) slayBoss = true;
             for (int b = 0; b < BOSS_NAMES.length; b++) {
                 if (!low.contains(BOSS_NAMES[b].toLowerCase())) continue;
                 int t = romanTier(lines.get(j));
@@ -3973,7 +4022,8 @@ public class AutoSlayerMod {
                 break;
             }
         }
-        if (slain) {
+        bossSpawnedOnBoard = slayBoss && !slainOrFailed;
+        if (slainOrFailed) {
             if (questActive && !questRequested) questActive = false;
         } else if (!questActive) {
             questActive = true;
