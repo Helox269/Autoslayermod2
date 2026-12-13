@@ -75,7 +75,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "3.6", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "3.7", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -991,11 +991,17 @@ public class AutoSlayerMod {
         return cachedBoss;
     }
 
-    /** True if a "Spawned by: <name>" tag names exactly this player (lowercase compare, whole word). */
+    /** True if a "Spawned by: [Rank] <name>" tag names exactly this player (strips rank tags like [VIP+]). */
     private static boolean isSpawnedByMe(String low, String meLower) {
         int idx = low.indexOf("spawned by:");
         if (idx < 0) return false;
         String rest = low.substring(idx + 11).trim();
+        // Strip leading rank/prefix tags such as "[vip+] " or "[mvp++] "
+        while (rest.startsWith("[")) {
+            int close = rest.indexOf(']');
+            if (close < 0) break;
+            rest = rest.substring(close + 1).trim();
+        }
         if (rest.equals(meLower)) return true;
         if (rest.startsWith(meLower)) {
             char next = rest.charAt(meLower.length());
@@ -3368,6 +3374,7 @@ public class AutoSlayerMod {
     private void stopBot(String why) {
         if (!enabled) return;
         enabled = false;
+        paused = false;
         dungeonMode = false;
         release();
         flushRestore();
