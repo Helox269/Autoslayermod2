@@ -74,7 +74,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "3.3", clientSideOnly = true)
+@Mod(modid = "autoslayer", version = "3.4", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -96,7 +96,7 @@ public class AutoSlayerMod {
     private boolean autoQuest = true;
     // Quest command. "/call maddox" opens the slayer menu and the bot clicks through it by item names.
     // Other forms: "/slayer %s %d" (%s = slayer type, %d = tier) or "use:Maddox Batphone" (right-click that hotbar item). TEST it first!
-    private String questCommand = "/call maddox";
+    private String questCommand = "use:Maddox Batphone";
     private int questTier = 4;                      // last known quest tier (read from the quest/boss name, e.g. "... IV")
     private boolean questActive = true;             // we believe a slayer quest is currently running
     private boolean questRequested;                 // command sent, waiting for the server to confirm
@@ -848,7 +848,7 @@ public class AutoSlayerMod {
             startSell();
             return;
         }
-        EntityLivingBase target = bossMode ? boss : (bossSpawnedOnBoard && !dungeonMode ? null : nearestMob(mc.thePlayer, RANGE));
+        EntityLivingBase target = bossMode ? boss : (bossSpawnedOnBoard && !dungeonMode ? nearestMob(mc.thePlayer, 6.5) : nearestMob(mc.thePlayer, RANGE));
         if (lastTarget != null && lastTarget != target && lastTarget.isDead && !bossMode) mobKills++;
         lastTarget = target;
         if (target == null) {
@@ -910,23 +910,59 @@ public class AutoSlayerMod {
     private EntityLivingBase scanForBoss() {
         if (dungeonMode) return scanForDungeonBoss();
         String me = mc.thePlayer.getName().toLowerCase();
+        // Pass 1: exact "Spawned by: <me>" armor stand match
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
             String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
             String low = name.toLowerCase();
-            // Never match player pets like "[Lv100] <you>'s Enderman" or mini-boss tags
             if (isMinibossTagged(name)) continue;
             if (isSpawnedByMe(low, me)) {
                 EntityLivingBase boss = resolveTaggedMob(en, true);
                 if (boss != null && !hasNearbyMinibossTag(boss) && !miniCache.contains(boss.getEntityId())) {
-                    // Read tier from the boss's own overhead name tag if present
                     int t = findNearbyBossTier(boss);
                     if (t > 0) questTier = t;
                     return boss;
                 }
             }
         }
+        // Pass 2 (Fallback when scoreboard says "Slay the boss!"):
+        // On FakePixel, if "Spawned by:" tag is missing/delayed/higher up, lock onto the closest
+        // matching boss nametag that is NOT owned by another player.
+        if (bossSpawnedOnBoard) {
+            String expected = BOSS_NAMES[type].toLowerCase();
+            EntityLivingBase best = null;
+            double bestDist = 28.0;
+            for (Entity en : mc.theWorld.loadedEntityList) {
+                if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+                String name = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText());
+                String low = name.toLowerCase();
+                if (isMinibossTagged(name)) continue;
+                if (!low.contains(expected) && !(type == 0 && low.contains("atoned horror"))) continue;
+                EntityLivingBase cand = resolveTaggedMob(en, true);
+                if (cand == null || hasNearbyMinibossTag(cand) || miniCache.contains(cand.getEntityId())) continue;
+                if (hasOtherOwnerTag(cand, me)) continue;
+                double d = mc.thePlayer.getDistanceToEntity(cand);
+                if (d < bestDist) { bestDist = d; best = cand; }
+            }
+            if (best != null) {
+                int t = findNearbyBossTier(best);
+                if (t > 0) questTier = t;
+                return best;
+            }
+        }
         return null;
+    }
+
+    /** True if this mob has a "Spawned by: <someone else>" armor stand stacked on it. */
+    private boolean hasOtherOwnerTag(EntityLivingBase mob, String meLower) {
+        for (Entity en : mc.theWorld.loadedEntityList) {
+            if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
+            if (Math.abs(en.posY - mob.posY) > 5.5) continue;
+            if (Math.hypot(en.posX - mob.posX, en.posZ - mob.posZ) > 3.5) continue;
+            String low = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText()).toLowerCase();
+            if (low.contains("spawned by:") && !isSpawnedByMe(low, meLower)) return true;
+        }
+        return false;
     }
 
     /** True if any armor stand stacked near this mob has a mini-boss name. */
@@ -967,11 +1003,11 @@ public class AutoSlayerMod {
         EntityLivingBase best = null;
         double bestScore = Double.MAX_VALUE;
         Class<?> kind = dungeonMode ? EntityMob.class : MOBS[type];
-        double maxHd = strictBoss ? 2.5 : 3.5;
+        double maxHd = strictBoss ? 3.2 : 3.8;
         for (Entity en : mc.theWorld.loadedEntityList) {
             if (!(en instanceof EntityLivingBase) || !kind.isInstance(en) || en.isDead) continue;
             if (((EntityLivingBase) en).getHealth() <= 0) continue;
-            if (Math.abs(en.posY - tag.posY) > 3.5) continue;
+            if (Math.abs(en.posY - tag.posY) > 5.5) continue;
             double hd = Math.hypot(en.posX - tag.posX, en.posZ - tag.posZ);
             if (hd > maxHd) continue;
             if (petCache.contains(en.getEntityId()) || (!strictBoss && foreignCache.contains(en.getEntityId()))) continue;
@@ -1029,18 +1065,6 @@ public class AutoSlayerMod {
         return null;
     }
 
-    /** True if this mob has our own "Spawned by: <me>" armor stand stacked on it. */
-    private boolean isOwnedByMe(EntityLivingBase mob, String meLower) {
-        for (Entity en : mc.theWorld.loadedEntityList) {
-            if (!(en instanceof EntityArmorStand) && !en.hasCustomName()) continue;
-            if (Math.abs(en.posY - mob.posY) > 4.5) continue;
-            if (Math.hypot(en.posX - mob.posX, en.posZ - mob.posZ) > 3.5) continue;
-            String low = StringUtils.stripControlCodes(en.getDisplayName().getUnformattedText()).toLowerCase();
-            if (isSpawnedByMe(low, meLower)) return true;
-        }
-        return false;
-    }
-
     /** Re-scans name tags every second: which mobs are mini-bosses, pets, or other players' bosses. */
     private void refreshMinibossCache() {
         miniCache.clear();
@@ -1066,7 +1090,7 @@ public class AutoSlayerMod {
             }
             if (!dungeonMode && (low.contains(BOSS_NAMES[type].toLowerCase()) || (type == 0 && low.contains("atoned horror")))) {
                 EntityLivingBase bMob = resolveTaggedMob(en, false);
-                if (bMob != null && bMob != cachedBoss && !isOwnedByMe(bMob, me)) {
+                if (bMob != null && bMob != cachedBoss && hasOtherOwnerTag(bMob, me)) {
                     foreignCache.add(bMob.getEntityId());
                 }
                 continue;
@@ -1224,6 +1248,13 @@ public class AutoSlayerMod {
             questRequested = false;
             questAttempts = 0;
             questGuiTicks = 0;
+        }
+        if (questRequested && !isPlayerMsg && lowAll.contains("unknown command")
+                && !questCommand.toLowerCase().startsWith("use:") && findSlot("Maddox Batphone") >= 0) {
+            questCommand = "use:Maddox Batphone";
+            questRetryAt = System.currentTimeMillis() + 500;
+            questAttempts = Math.max(0, questAttempts - 1);
+            say("Server does not have that quest command -> switched to Maddox Batphone!");
         }
         if (sellGuiTicks > 0 && !sellOpened && !isPlayerMsg && lowAll.contains("cookie")) {
             autoSell = false;
