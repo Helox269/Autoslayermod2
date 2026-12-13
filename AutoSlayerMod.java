@@ -78,7 +78,7 @@ import java.util.regex.Pattern;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-@Mod(modid = "autoslayer", version = "3.10.1", clientSideOnly = true)
+@Mod(modid = "autoslayer", name = "AutoSlayer", version = "3.10.2", clientSideOnly = true)
 public class AutoSlayerMod {
     // Settings
     private static final Class<?>[] MOBS = {
@@ -138,7 +138,7 @@ public class AutoSlayerMod {
     private long lootUntilTick;                     // collect ground drops until this tick
     private int stopAfterKills, stopAfterDeaths, stopAfterMinutes;  // session limits, 0 = no limit
     private String webhookUrl = "";                 // Discord webhook for kills/deaths/stops, empty = off
-    private boolean deathScreenshot = true;         // screenshot on death
+    private boolean deathScreenshot = false;        // screenshot on death (default OFF since v3.10.1: it can freeze phones for seconds)
     private String weaponItem = "";                 // optional custom weapon name part (for non-sword/non-axe weapons)
     private String ignoreLoot = "rotten flesh,bone,string,spider eye,cobblestone,arrow,ender pearl";
     private int maxConsecutiveDeaths = 3;           // auto-pause if you die this many times in a row (0 = off)
@@ -470,6 +470,16 @@ public class AutoSlayerMod {
             bossSpawnedOnBoard = false;
             paused = false;
             losCache.clear();
+            pendingBatphoneCmd = null;
+            pendingBatphoneDelay = 0;
+            prevTickX = prevTickY = prevTickZ = Double.NaN;
+            laserUntilTick = -1;
+            laserGuardianNear = false;
+            laserGuardianScanTick = -1000;
+            voidgloomHitsPhase = false;
+            activeHead = null;
+            headLookTicks = 0;
+            headRetryAfter.clear();
             needFreeChest = false;
             freeChestPos = null;
             freeChestTicks = 0;
@@ -525,6 +535,8 @@ public class AutoSlayerMod {
         paused = false;
         losCache.clear();
         laserUntilTick = -1;
+        laserGuardianNear = false;
+        laserGuardianScanTick = -1000;
         voidgloomHitsPhase = false;
         activeHead = null;
         headLookTicks = 0;
@@ -564,6 +576,10 @@ public class AutoSlayerMod {
             pendingBatphoneDelay = 0;
             pendingServerDeath = false;
             postDeathCooldownTicks = 0;
+            laserUntilTick = -1;
+            laserGuardianNear = false;
+            laserGuardianScanTick = -1000;
+            headRetryAfter.clear();
             cachedBoss = null;
             cachedMiniboss = null;
             activeBeacon = null;
@@ -598,7 +614,7 @@ public class AutoSlayerMod {
             if (!Double.isNaN(prevTickX) && inFight && bossMode && !dungeonMode) {
                 double jx = mc.thePlayer.posX - prevTickX, jy = mc.thePlayer.posY - prevTickY, jz = mc.thePlayer.posZ - prevTickZ;
                 double jump = Math.sqrt(jx * jx + jy * jy + jz * jz);
-                boolean justTeleported = aotvDelay >= aotvCooldown - 2;   // our own AOTV hop, not a respawn
+                boolean justTeleported = aotvDelay > 0 && aotvDelay >= aotvCooldown - 2;   // our own AOTV hop, not a respawn
                 boolean bossGone = cachedBoss == null || cachedBoss.isDead || mc.thePlayer.getDistanceToEntity(cachedBoss) > 35.0;
                 if (jump >= 28.0 && !justTeleported && bossGone && prevTickHpFrac < 0.85F && hpFracNow0 >= 0.95F) {
                     respawnTeleport = true;
@@ -719,6 +735,12 @@ public class AutoSlayerMod {
                     if (tickCounter - (packed >>> 1) > 20L) lit.remove();
                 }
             }
+            if (!headRetryAfter.isEmpty()) {
+                java.util.Iterator<Map.Entry<Integer, Long>> hit = headRetryAfter.entrySet().iterator();
+                while (hit.hasNext()) {
+                    if (hit.next().getValue().longValue() <= tickCounter) hit.remove();
+                }
+            }
         }
         if (tickCounter % 5 == 0) {
             refreshMinibossCache();
@@ -788,6 +810,8 @@ public class AutoSlayerMod {
             if (!bossMode) {       // fight over: drop any dodge or panic left from it
                 voidgloomHitsPhase = false;   // a stale Hits flag made normal Endermen burn Soulcry and skip Ice Spray
                 laserUntilTick = -1;
+                laserGuardianNear = false;
+                laserGuardianScanTick = -1000;
                 activeHead = null;
                 headLookTicks = 0;
                 headRetryAfter.clear();
@@ -916,7 +940,7 @@ public class AutoSlayerMod {
         // Running away puts you out of beam reach, which deals 20% max HP/s true damage.
         if (bossMode && !minibossMode && boss != null && type == 3 && questTier >= 4
                 && (tickCounter < laserUntilTick || hasNearbyLaserGuardian(boss))) {
-            if (lookAtHeads && handleNukekubiHeads(boss)) return;   // a head can spawn during the 17% laser phase
+            if (lookAtHeads && curHpFrac >= 0.35F && handleNukekubiHeads(boss)) return;   // glance at 17% head only if HP is safe
             escapeTicks = 0;   // a dodge queued before/during the beams must not fire after them
             panicTicks = 0;
             orbitBossForLasers(boss);
@@ -1402,7 +1426,7 @@ public class AutoSlayerMod {
                     questRetryAt = System.currentTimeMillis() + 18000;
                     say("Maddox answered -> opening slayer menu");
                 }
-            } else if (questRequested && (lowAll.contains("whoa! slow down") || lowAll.contains("leave your message")
+            } else if (questRequested && ((mc.currentScreen == null && lowAll.contains("whoa! slow down")) || lowAll.contains("leave your message")
                     || lowAll.contains("not picking up") || lowAll.contains("no answer") || lowAll.contains("line is off"))) {
                 questRetryAt = System.currentTimeMillis() + 22000;   // respect the 20s Maddox Batphone cooldown
                 questAttempts = Math.max(0, questAttempts - 1);
@@ -1591,7 +1615,14 @@ public class AutoSlayerMod {
             ignoredKeys.clear();
             activeKey = null;
             say("Joining " + FLOORS[floorIdx]);
-            String cmd = joinCommand.contains("%") ? String.format(joinCommand, FLOORS[floorIdx]) : joinCommand;
+            String cmd = joinCommand;
+            if (joinCommand.contains("%")) {
+                try {
+                    cmd = String.format(joinCommand, FLOORS[floorIdx]);
+                } catch (RuntimeException ex) {
+                    cmd = joinCommand;   // a bad format text in settings must not break every tick
+                }
+            }
             mc.thePlayer.sendChatMessage(cmd);
             joinWorld = mc.theWorld;
             dungeonDelay = 400; // wait up to 20 seconds for the dungeon to load
@@ -2077,7 +2108,7 @@ public class AutoSlayerMod {
                 : (dungeonMode && dungeonAutoStart && !dungeonStarted) ? "Starting dungeon"
                 : activeBeacon != null ? "Picking beacon"
                 : activeKey != null ? "Picking key"
-                : tickCounter < laserUntilTick ? "LASER PHASE" : escapeTicks > 0 ? "Dodging" : counterTicks > 0 ? "Counter-attack"
+                : (tickCounter < laserUntilTick || laserGuardianNear) ? "LASER PHASE" : escapeTicks > 0 ? "Dodging" : counterTicks > 0 ? "Counter-attack"
                 : bossMode ? (voidgloomHitsPhase ? "Boss (HITS)" : "Boss fight") : "Farming";
         String what = dungeonMode ? "Dungeon " + FLOORS[floorIdx] : NAMES[type];
         mc.fontRendererObj.drawStringWithShadow("AutoSlayer ON: " + what + " | " + state, HUD_X, HUD_Y, 0x55FF55);
@@ -2574,8 +2605,9 @@ public class AutoSlayerMod {
                 }
             }
         }
-        // 3. Reliable block scan every 3 ticks around the anchor (boss or player)
-        if (deep && best == null && tickCounter - beaconScanTick >= 3) {
+        // 3. Reliable block scan every 6 ticks around the anchor (boss or player). It looks at ~26,000 blocks,
+        //    so it runs less often (v3.10.1) to keep phones smooth; steps 1 and 2 above still react every tick.
+        if (deep && best == null && tickCounter - beaconScanTick >= 6) {
             beaconScanTick = tickCounter;
             int cx = (int) Math.floor(anchor.posX);
             int cy = (int) Math.floor(anchor.posY);
@@ -3123,19 +3155,19 @@ public class AutoSlayerMod {
         if (type == 3 && !minibossMode && questTier >= 4) {
             if (!laser66Done && lastBossFrac > 0.84 && f <= 0.84) {
                 laser66Done = true;
-                laserUntilTick = tickCounter + laser66Ticks;
+                laserUntilTick = Math.max(laserUntilTick, tickCounter + laser66Ticks);
                 if (healDelay == 0) { heal(); itemUseDelay = 2; }
                 say("Voidgloom 83% Broken Heart Radiation (orbiting the boss)");
             }
             if (!laser33Done && lastBossFrac > 0.51 && f <= 0.51) {
                 laser33Done = true;
-                laserUntilTick = tickCounter + laser66Ticks;
+                laserUntilTick = Math.max(laserUntilTick, tickCounter + laser66Ticks);
                 if (healDelay == 0) { heal(); itemUseDelay = 2; }
                 say("Voidgloom 50% Broken Heart Radiation (orbiting the boss)");
             }
             if (!laser17Done && lastBossFrac > 0.18 && f <= 0.18) {
                 laser17Done = true;
-                laserUntilTick = tickCounter + laser33Ticks;
+                laserUntilTick = Math.max(laserUntilTick, tickCounter + laser33Ticks);
                 if (healDelay == 0) { heal(); itemUseDelay = 2; }
                 say("Voidgloom 17% Broken Heart Radiation (orbiting the boss)");
             }
@@ -3317,6 +3349,8 @@ public class AutoSlayerMod {
         pendingRestoreSlot = -1;
         pendingBatphoneCmd = null;
         pendingBatphoneDelay = 0;
+        pendingServerDeath = false;
+        pendingDeathReason = "";
         String why = reason == null ? "" : reason;
 
         boolean wasFight = inFight || bossMode;
@@ -3349,6 +3383,8 @@ public class AutoSlayerMod {
         Arrays.fill(hpHist, 0F);
         // Drop the boss lock now so tick() never prints "Boss left without dying"
         laserUntilTick = -1;
+        laserGuardianNear = false;
+        laserGuardianScanTick = -1000;
         bossSpawnedOnBoard = false;
         activeHead = null;
         headLookTicks = 0;
@@ -4480,7 +4516,7 @@ public class AutoSlayerMod {
             stopAfterDeaths = optInt(pr, "stopAfterDeaths", 0);
             stopAfterMinutes = optInt(pr, "stopAfterMinutes", 0);
             webhookUrl = opt(pr, "webhookUrl", "");
-            deathScreenshot = Boolean.parseBoolean(opt(pr, "deathScreenshot", "true"));
+            deathScreenshot = Boolean.parseBoolean(opt(pr, "deathScreenshot", "false"));
             weaponItem = opt(pr, "weaponItem", weaponItem);
             ignoreLoot = opt(pr, "ignoreLoot", ignoreLoot);
             maxConsecutiveDeaths = optInt(pr, "maxConsecutiveDeaths", maxConsecutiveDeaths);
